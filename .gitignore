@@ -1,0 +1,18 @@
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+*~
+
+# LuaRocks build artifacts
+*.rock
+*.src.rock
+luarocks/
+.luarocks/
+lua_modules/
+
+# Local environment / secrets
+.env
+.env.*
+*.pem
+*.key
