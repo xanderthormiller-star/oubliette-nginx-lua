@@ -134,5 +134,11 @@ luarocks make oubliette-shunt-1.0.0-1.rockspec
 - **Egress Header Hygiene**: Removes `X-Oubliette-*` headers on egress and sets standard response headers (`X-Request-ID`, `X-Powered-By: OpenResty`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`).
 - **Fail-Closed `200 OK` Decoys**: Upstream `400`, `403`, `404`, and `5xx` errors are intercepted into route-shaped `200 OK` decoys while preserving `401` responses for legitimate token refresh flows.
 
+## How to View Your Live GUI Dashboard
+
+1. **Oubliette Command Center (Hosted Kill Zone Telemetry):** Open `https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_KEY>` in your browser to view real-time KPIs (`SSE LIVE`), trapped Layer 3 sessions, hop-by-hop scraper timelines, `/robots.txt` honeypot hits, and compute-sink attrition (ms) for your tenant.
+2. **Raw Telemetry JSON Polling:** Query `https://sandbox.getoubliette.com/telemetry?tenant=<YOUR_SISU_TENANT_KEY>` (or `GET /telemetry` against your edge proxy) to inspect structured JSON metrics.
+3. **Local Testing:** If running locally (`http://localhost:8000`), open `http://localhost:8000/dashboard`.
+
 ## Support & Contact
 For any comments, suggestions or help, please email xanderthor@sisuworldwide.com

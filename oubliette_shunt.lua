@@ -281,6 +281,10 @@ local function resolve_tenant_key()
     return trim(env_legacy)
   end
 
+  if ngx and ngx.var and type(ngx.var.http_x_sisu_tenant_key) == "string" and trim(ngx.var.http_x_sisu_tenant_key) ~= "" then
+    return trim(ngx.var.http_x_sisu_tenant_key)
+  end
+
   return ""
 end
 
@@ -1792,6 +1796,7 @@ local function route_to_sandbox(reason)
   ngx.var.oubliette_upstream_scheme = "https"
   ngx.var.oubliette_upstream_host = DEFAULT_SANDBOX_HOST
   ngx.req.clear_header("Authorization")
+  ngx.req.set_header("X-SiSu-Plugin", "nginx-lua")
   if tenant_key ~= "" then
     ngx.req.set_header("X-SiSu-Tenant-Key", tenant_key)
   else
