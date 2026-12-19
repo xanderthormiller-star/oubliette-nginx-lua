@@ -1,9 +1,9 @@
 package = "oubliette-shunt"
-version = "1.0.0-1"
+version = "1.2.0-1"
 
 source = {
    url = "git+https://github.com/xanderthormiller-star/oubliette-nginx-lua.git",
-   tag = "v1.0.0",
+   tag = "v1.2.0",
 }
 
 description = {
