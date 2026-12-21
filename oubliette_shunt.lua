@@ -29,6 +29,21 @@ if not (ok_sha256 and type(resty_sha256) == "table" and type(resty_sha256.new) =
   ok_sha256 = false
   resty_sha256 = nil
 end
+local ok_resty_str, resty_str = pcall(require, "resty.string")
+if not (ok_resty_str and type(resty_str) == "table" and type(resty_str.to_hex) == "function") then
+  ok_resty_str = false
+  resty_str = nil
+end
+local ok_cjson, cjson = pcall(require, "cjson.safe")
+if not (ok_cjson and type(cjson) == "table" and type(cjson.encode) == "function") then
+  ok_cjson, cjson = pcall(require, "cjson")
+  if not (ok_cjson and type(cjson) == "table" and type(cjson.encode) == "function") then
+    ok_cjson = false
+    cjson = nil
+  end
+end
+
+local _logged_auto_hosts = {}
 
 local DEFAULT_SANDBOX_URL = "https://sandbox.getoubliette.com"
 local DEFAULT_SANDBOX_HOST = "sandbox.getoubliette.com"
@@ -175,6 +190,177 @@ local function bxor32(x, y)
   return pure_bxor32(x, y)
 end
 
+local function pure_band32(a, b)
+  a = u32(a)
+  b = u32(b)
+  local res = 0
+  local bit_val = 1
+  for _ = 0, 31 do
+    local a_bit = a % 2
+    local b_bit = b % 2
+    if a_bit == 1 and b_bit == 1 then
+      res = res + bit_val
+    end
+    a = (a - a_bit) / 2
+    b = (b - b_bit) / 2
+    bit_val = bit_val * 2
+  end
+  return res
+end
+
+local band32 = (ok_bit and bit and bit.band) and function(a, b) return u32(bit.band(a, b)) end or pure_band32
+
+local function rshift32(x, n)
+  if ok_bit and bit and bit.rshift then
+    return u32(bit.rshift(x, n))
+  end
+  return math.floor(u32(x) / POW2[n])
+end
+
+local function rotr32(x, n)
+  if ok_bit and bit and bit.ror then
+    return u32(bit.ror(x, n))
+  end
+  local v = u32(x)
+  local right = math.floor(v / POW2[n])
+  local left = (v % POW2[n]) * POW2[32 - n]
+  return u32(left + right)
+end
+
+local SHA256_K = {
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+}
+
+local function pure_sha256_raw(input)
+  local msg = tostring(input or "")
+  local len = #msg
+  local bit_len = len * 8
+  local pad_len = 64 - ((len + 9) % 64)
+  if pad_len == 64 then
+    pad_len = 0
+  end
+  local hi_bits = math.floor(bit_len / MOD32)
+  local lo_bits = bit_len % MOD32
+  local padded = msg
+    .. "\128"
+    .. string.rep("\0", pad_len)
+    .. string.char(
+      math.floor(hi_bits / 16777216) % 256,
+      math.floor(hi_bits / 65536) % 256,
+      math.floor(hi_bits / 256) % 256,
+      hi_bits % 256,
+      math.floor(lo_bits / 16777216) % 256,
+      math.floor(lo_bits / 65536) % 256,
+      math.floor(lo_bits / 256) % 256,
+      lo_bits % 256
+    )
+
+  local h0 = 0x6a09e667
+  local h1 = 0xbb67ae85
+  local h2 = 0x3c6ef372
+  local h3 = 0xa54ff53a
+  local h4 = 0x510e527f
+  local h5 = 0x9b05688c
+  local h6 = 0x1f83d9ab
+  local h7 = 0x5be0cd19
+
+  local w = {}
+  for offset = 1, #padded, 64 do
+    for i = 1, 16 do
+      local pos = offset + (i - 1) * 4
+      local b1, b2, b3, b4 = string.byte(padded, pos, pos + 3)
+      w[i] = ((b1 * 256 + b2) * 256 + b3) * 256 + b4
+    end
+    for i = 17, 64 do
+      local v15 = w[i - 15]
+      local s0 = bxor32(bxor32(rotr32(v15, 7), rotr32(v15, 18)), rshift32(v15, 3))
+      local v2 = w[i - 2]
+      local s1 = bxor32(bxor32(rotr32(v2, 17), rotr32(v2, 19)), rshift32(v2, 10))
+      w[i] = u32(w[i - 16] + s0 + w[i - 7] + s1)
+    end
+
+    local a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+    for i = 1, 64 do
+      local S1 = bxor32(bxor32(rotr32(e, 6), rotr32(e, 11)), rotr32(e, 25))
+      local ch = bxor32(band32(e, f), band32(u32(MOD32 - 1 - e), g))
+      local temp1 = u32(h + S1 + ch + SHA256_K[i] + w[i])
+      local S0 = bxor32(bxor32(rotr32(a, 2), rotr32(a, 13)), rotr32(a, 22))
+      local maj = bxor32(bxor32(band32(a, b), band32(a, c)), band32(b, c))
+      local temp2 = u32(S0 + maj)
+
+      h = g
+      g = f
+      f = e
+      e = u32(d + temp1)
+      d = c
+      c = b
+      b = a
+      a = u32(temp1 + temp2)
+    end
+
+    h0 = u32(h0 + a)
+    h1 = u32(h1 + b)
+    h2 = u32(h2 + c)
+    h3 = u32(h3 + d)
+    h4 = u32(h4 + e)
+    h5 = u32(h5 + f)
+    h6 = u32(h6 + g)
+    h7 = u32(h7 + h)
+  end
+
+  local words = { h0, h1, h2, h3, h4, h5, h6, h7 }
+  local out = {}
+  for i = 1, 8 do
+    local v = words[i]
+    out[i] = string.char(
+      math.floor(v / 16777216) % 256,
+      math.floor(v / 65536) % 256,
+      math.floor(v / 256) % 256,
+      v % 256
+    )
+  end
+  return table.concat(out)
+end
+
+local function sha256_raw(input)
+  local msg = tostring(input or "")
+  if ok_sha256 and resty_sha256 then
+    local ok, digest = pcall(function()
+      local h = resty_sha256:new()
+      h:update(msg)
+      return h:final()
+    end)
+    if ok and type(digest) == "string" and #digest == 32 then
+      return digest
+    end
+  end
+  return pure_sha256_raw(msg)
+end
+
+local function sha256_hex(input)
+  local raw = sha256_raw(input)
+  if ok_resty_str and resty_str then
+    local ok, hex = pcall(resty_str.to_hex, raw)
+    if ok and type(hex) == "string" and #hex == 64 then
+      return hex
+    end
+  end
+  local out = {}
+  for i = 1, #raw do
+    out[i] = string.format("%02x", string.byte(raw, i))
+  end
+  return table.concat(out)
+end
+
+_M.sha256_hex = sha256_hex
+
 local function rotl32(x, n)
   x = u32(x)
   if ok_bit and bit and bit.rol then
@@ -256,7 +442,85 @@ local function resolve_setting(var_name, env_name, default_value)
   return default_value
 end
 
-local function resolve_tenant_key()
+local function normalize_host_seed(raw)
+  if type(raw) ~= "string" then
+    return ""
+  end
+  local s = raw:gsub("[\r\n]", "")
+  s = trim(s)
+  if s == "" or s == "_" or s:find("*", 1, true) then
+    return ""
+  end
+  if s:sub(1, 1) == "[" then
+    local bracket_end = s:find("]", 1, true)
+    if bracket_end then
+      s = s:sub(1, bracket_end)
+    end
+  else
+    s = s:gsub(":%d+$", "")
+  end
+  s = string.lower(s)
+  s = s:gsub("%.+$", "")
+  return trim(s)
+end
+
+local function resolve_host_seed(explicit_host)
+  local candidate = normalize_host_seed(explicit_host)
+  if candidate ~= "" then
+    return candidate
+  end
+  if ngx and ngx.var then
+    candidate = normalize_host_seed(ngx.var.server_name)
+    if candidate ~= "" then
+      return candidate
+    end
+    candidate = normalize_host_seed(ngx.var.host)
+    if candidate ~= "" then
+      return candidate
+    end
+    candidate = normalize_host_seed(ngx.var.http_host)
+    if candidate ~= "" then
+      return candidate
+    end
+  end
+  return "localhost"
+end
+
+local function normalize_token(raw)
+  if type(raw) ~= "string" then
+    return ""
+  end
+  local stripped = raw:gsub("^%s*[Bb][Ee][Aa][Rr][Ee][Rr]%s+", "")
+  return trim(stripped)
+end
+
+local function add_token(tokens, seen, raw)
+  local token = normalize_token(raw)
+  if token ~= "" and not seen[token] then
+    seen[token] = true
+    tokens[#tokens + 1] = token
+  end
+end
+
+local function encode_auto_keys_log(payload)
+  if ok_cjson and cjson then
+    local ok, encoded = pcall(cjson.encode, payload)
+    if ok and type(encoded) == "string" then
+      return encoded
+    end
+  end
+  return string.format(
+    '{"event":"%s","mode":"%s","sisu_tenant_key":"%s","authorized_token_preview":"%s","dashboard_url":"%s","warning":"%s"}',
+    escape_json_string(payload.event),
+    escape_json_string(payload.mode),
+    escape_json_string(payload.sisu_tenant_key),
+    escape_json_string(payload.authorized_token_preview),
+    escape_json_string(payload.dashboard_url),
+    escape_json_string(payload.warning)
+  )
+end
+
+local function resolve_configured_tenant_key()
   if ngx and ngx.var then
     if type(ngx.var.sisu_tenant_key) == "string" and trim(ngx.var.sisu_tenant_key) ~= "" then
       return trim(ngx.var.sisu_tenant_key)
@@ -288,18 +552,92 @@ local function resolve_tenant_key()
   return ""
 end
 
+local function resolve_oubliette_keys(host)
+  local host_seed = resolve_host_seed(host)
+
+  local tenant_key = resolve_configured_tenant_key()
+  local tenant_was_auto = false
+  if tenant_key == "" then
+    tenant_key = "sisu_" .. string.sub(sha256_hex("sisu-tenant:" .. host_seed), 1, 16)
+    tenant_was_auto = true
+  end
+
+  local configured_cursor_secret = trim(resolve_setting("oubliette_cursor_secret", "OUBLIETTE_CURSOR_SECRET", ""))
+  local cursor_secret = configured_cursor_secret
+  if cursor_secret == "" then
+    cursor_secret = sha256_hex("oubliette-cursor:" .. tenant_key)
+  end
+
+  local tokens = {}
+  local seen = {}
+  local csv_tokens = resolve_setting("oubliette_authorized_tokens", "AUTHORIZED_TOKENS", "")
+  if csv_tokens ~= "" then
+    for entry in string.gmatch(csv_tokens, "[^,]+") do
+      add_token(tokens, seen, entry)
+    end
+  end
+
+  if ngx and ngx.var and type(ngx.var.oubliette_expected_token) == "string" and ngx.var.oubliette_expected_token ~= "" then
+    add_token(tokens, seen, ngx.var.oubliette_expected_token)
+  end
+
+  local env_auth_token = os.getenv("AUTHORIZED_TOKEN")
+  if type(env_auth_token) == "string" and env_auth_token ~= "" then
+    for entry in string.gmatch(env_auth_token, "[^,]+") do
+      add_token(tokens, seen, entry)
+    end
+  end
+
+  local env_bearer_token = os.getenv("OUBLIETTE_BEARER_TOKEN")
+  if type(env_bearer_token) == "string" and env_bearer_token ~= "" then
+    for entry in string.gmatch(env_bearer_token, "[^,]+") do
+      add_token(tokens, seen, entry)
+    end
+  end
+
+  local token_was_auto = false
+  local raw_tokens = table.concat(tokens, ",")
+  if #tokens == 0 then
+    local auto_token = "tok_auto_" .. string.sub(sha256_hex("oubliette-auth:" .. tenant_key .. ":" .. host_seed), 1, 24)
+    tokens[1] = auto_token
+    raw_tokens = auto_token
+    token_was_auto = true
+  end
+
+  if (tenant_was_auto or token_was_auto) and not _logged_auto_hosts[host_seed] then
+    _logged_auto_hosts[host_seed] = true
+    if ngx and type(ngx.log) == "function" then
+      local warn_level = ngx.WARN or 5
+      ngx.log(warn_level, encode_auto_keys_log({
+        event = "oubliette_auto_keys_active",
+        mode = "zero-config-bootstrap",
+        sisu_tenant_key = tenant_key,
+        authorized_token_preview = token_was_auto and (string.sub(raw_tokens, 1, 12) .. "...") or "configured",
+        dashboard_url = "https://sandbox.getoubliette.com/dashboard?tenant=" .. tenant_key,
+        warning = "Hostname-derived bootstrap token is active. Set private AUTHORIZED_TOKENS before protecting sensitive production APIs.",
+      }))
+    end
+  end
+
+  return {
+    host_seed = host_seed,
+    sisu_tenant_key = tenant_key,
+    oubliette_cursor_secret = cursor_secret,
+    authorized_tokens = tokens,
+    raw_authorized_tokens = raw_tokens,
+    tenant_was_auto = tenant_was_auto,
+    token_was_auto = token_was_auto,
+  }
+end
+
+_M.resolve_oubliette_keys = resolve_oubliette_keys
+
+local function resolve_tenant_key()
+  return resolve_oubliette_keys().sisu_tenant_key
+end
+
 local function resolve_cursor_secret()
-  local configured = resolve_setting("oubliette_cursor_secret", "OUBLIETTE_CURSOR_SECRET", "")
-  if trim(configured) ~= "" then
-    return trim(configured)
-  end
-
-  local tenant_key = resolve_tenant_key()
-  if tenant_key ~= "" then
-    return tenant_key
-  end
-
-  return DEFAULT_CURSOR_SECRET
+  return resolve_oubliette_keys().oubliette_cursor_secret
 end
 
 local function normalize_request_path()
@@ -612,13 +950,6 @@ local function compute_keyed_digest(secret, message)
   local key = tostring(secret or DEFAULT_CURSOR_SECRET)
   local msg = tostring(message or "")
 
-  if ngx and type(ngx.hmac_sha1) == "function" then
-    local ok, mac = pcall(ngx.hmac_sha1, key, msg)
-    if ok and type(mac) == "string" and #mac > 0 then
-      return mac
-    end
-  end
-
   if ok_sha256 and resty_sha256 then
     local ok, mac = pcall(function()
       return hmac_with_hash_fn(function(input)
@@ -632,10 +963,13 @@ local function compute_keyed_digest(secret, message)
     end
   end
 
-  if ngx and type(ngx.sha1_bin) == "function" then
-    local ok, mac = pcall(function()
-      return hmac_with_hash_fn(ngx.sha1_bin, key, msg)
-    end)
+  local ok_pure, pure_mac = pcall(hmac_with_hash_fn, pure_sha256_raw, key, msg)
+  if ok_pure and type(pure_mac) == "string" and #pure_mac > 0 then
+    return pure_mac
+  end
+
+  if ngx and type(ngx.hmac_sha1) == "function" then
+    local ok, mac = pcall(ngx.hmac_sha1, key, msg)
     if ok and type(mac) == "string" and #mac > 0 then
       return mac
     end
@@ -1716,48 +2050,8 @@ local function strip_untrusted_oubliette_headers()
   return spoofed
 end
 
-local function normalize_token(raw)
-  if type(raw) ~= "string" then
-    return ""
-  end
-  local stripped = raw:gsub("^%s*[Bb][Ee][Aa][Rr][Ee][Rr]%s+", "")
-  return trim(stripped)
-end
-
-local function add_token(tokens, seen, raw)
-  local token = normalize_token(raw)
-  if token ~= "" and not seen[token] then
-    seen[token] = true
-    tokens[#tokens + 1] = token
-  end
-end
-
 local function resolve_authorized_tokens()
-  local tokens = {}
-  local seen = {}
-
-  local csv_tokens = resolve_setting("oubliette_authorized_tokens", "AUTHORIZED_TOKENS", "")
-  if csv_tokens ~= "" then
-    for entry in string.gmatch(csv_tokens, "[^,]+") do
-      add_token(tokens, seen, entry)
-    end
-  end
-
-  if ngx and ngx.var and type(ngx.var.oubliette_expected_token) == "string" and ngx.var.oubliette_expected_token ~= "" then
-    add_token(tokens, seen, ngx.var.oubliette_expected_token)
-  end
-
-  local env_auth_token = os.getenv("AUTHORIZED_TOKEN")
-  if type(env_auth_token) == "string" and env_auth_token ~= "" then
-    add_token(tokens, seen, env_auth_token)
-  end
-
-  local env_bearer_token = os.getenv("OUBLIETTE_BEARER_TOKEN")
-  if type(env_bearer_token) == "string" and env_bearer_token ~= "" then
-    add_token(tokens, seen, env_bearer_token)
-  end
-
-  return tokens
+  return resolve_oubliette_keys().authorized_tokens
 end
 
 --- Check candidate token against all configured tokens in constant time without early exit.

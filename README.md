@@ -6,9 +6,17 @@ Lightweight OpenResty / NGINX Lua edge shunt for the [Oubliette](https://oubliet
 - **Expired or malformed tokens** on standard API routes receive an RFC-6750 `401 Unauthorized` response so legitimate clients can refresh credentials cleanly.
 - **Rogue, unauthenticated, spoofed, or lure-path traffic** is silently shunted over verified TLS to `https://sandbox.getoubliette.com` with fail-closed `200 OK` route-shaped polymorphic decoy responses.
 
-## Quick Start (Docker One-Liner)
+## Quick Start (Zero-Config Docker One-Liner)
 
-Run the pre-built multi-arch (`linux/amd64`, `linux/arm64`) OpenResty drop-in image from GitHub Container Registry:
+Run the pre-built multi-arch (`linux/amd64`, `linux/arm64`) OpenResty drop-in image (`v1.3.0`) from GitHub Container Registry with zero configuration:
+
+```bash
+docker run --rm -p 8080:8080 ghcr.io/xanderthormiller-star/oubliette-nginx-lua:latest
+```
+
+With **Zero-Config Deterministic Key Derivation (`1.3.0`)**, Oubliette automatically derives a deterministic `SISU_TENANT_KEY`, `OUBLIETTE_CURSOR_SECRET`, and bootstrap `AUTHORIZED_TOKENS` from your request hostname (`server_name` or `Host`) when those variables are omitted, and logs the active tenant dashboard URL and token prefix once per worker/host.
+
+> **Production Security Warning:** Hostname-derived bootstrap tokens (`tok_auto_...`) are deterministic and intended for instant onboarding and local evaluation only. **Set private `AUTHORIZED_TOKENS` (and optionally `SISU_TENANT_KEY` and `OUBLIETTE_CURSOR_SECRET`) before protecting sensitive production APIs:**
 
 ```bash
 docker run --rm -p 8080:8080 \
@@ -20,11 +28,11 @@ docker run --rm -p 8080:8080 \
 To build locally from this repository:
 
 ```bash
-docker build -t oubliette-nginx-lua .
+docker build -t oubliette-nginx-lua:1.3.0 .
 docker run --rm -p 8080:8080 \
   -e AUTHORIZED_TOKENS="your-approved-bearer-token" \
   -e SISU_TENANT_KEY="your-tenant-key" \
-  oubliette-nginx-lua
+  oubliette-nginx-lua:1.3.0
 ```
 
 ## NGINX / OpenResty Configuration
@@ -104,7 +112,7 @@ See [`nginx.conf`](nginx.conf) for the complete configuration.
 Install `oubliette_shunt` directly into an existing OpenResty or LuaJIT environment using LuaRocks:
 
 ```bash
-luarocks install https://raw.githubusercontent.com/xanderthormiller-star/oubliette-nginx-lua/main/oubliette-shunt-1.0.0-1.rockspec
+luarocks install https://raw.githubusercontent.com/xanderthormiller-star/oubliette-nginx-lua/main/oubliette-shunt-1.3.0-1.rockspec
 ```
 
 Or build from a local clone:
@@ -112,16 +120,16 @@ Or build from a local clone:
 ```bash
 git clone https://github.com/xanderthormiller-star/oubliette-nginx-lua.git
 cd oubliette-nginx-lua
-luarocks make oubliette-shunt-1.0.0-1.rockspec
+luarocks make oubliette-shunt-1.3.0-1.rockspec
 ```
 
 ## Configuration Reference
 
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
-| `AUTHORIZED_TOKENS` | `""` | Comma-separated list of approved Bearer tokens (checked in constant time). |
-| `SISU_TENANT_KEY` | `""` | Tenant key sent as `X-SiSu-Tenant-Key` on shunted requests. |
-| `OUBLIETTE_CURSOR_SECRET` | Falls back to `SISU_TENANT_KEY` | HMAC secret for signing sticky pagination cursors (`?cursor=...`). |
+| `AUTHORIZED_TOKENS` | Auto-derived `tok_auto_...` | Comma-separated list of approved Bearer tokens (checked in constant time). |
+| `SISU_TENANT_KEY` | Auto-derived `sisu_...` | Tenant key sent as `X-SiSu-Tenant-Key` on shunted requests. |
+| `OUBLIETTE_CURSOR_SECRET` | `sha256("oubliette-cursor:" .. tenant_key)` | HMAC-SHA256 secret for signing sticky pagination cursors (`?cursor=...`). |
 | `PASS_THROUGH_PATHS` | `/health,/ready,/.well-known,/auth/refresh,/login` | Routes forwarded directly to `production_origin` without auth inspection. |
 | `LURE_PATHS` | `/api/v1/export/records,/api/v1/internal/keys,/api/v1/admin/ledger` | Decoy routes that always shunt to `sandbox_killzone`. |
 | `AUTH_401_PATHS` | `""` | Routes that return `401 Unauthorized` when `Authorization` is missing. |
