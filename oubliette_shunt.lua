@@ -22,7 +22,7 @@
 --]]
 
 local _M = {
-  VERSION = "1.5.0",
+  VERSION = "1.6.0",
 }
 
 local ok_bit, bit = pcall(require, "bit")
@@ -74,6 +74,14 @@ local DEFAULT_SANDBOX_URL = "https://sandbox.getoubliette.com"
 local DEFAULT_SANDBOX_HOST = "sandbox.getoubliette.com"
 local DEFAULT_MODE = "shadow-log-only"
 local DEFAULT_DECOY_EXECUTION = "edge-local"
+local DEFAULT_DECOY_SCHEMA_PROFILE = "generic-api"
+local VALID_DECOY_SCHEMA_PROFILES = {
+  ["generic-api"] = true,
+  ["catalog"] = true,
+  ["ledger"] = true,
+  ["metrics-series"] = true,
+}
+local CANARY_DERIVATION_PREFIX = "oubliette-canary-v1:"
 local DEFAULT_PROTECTED_PATH_PREFIXES = "/api/"
 local DEFAULT_EDGE_MAX_SHUNT_RPS = 100
 local PRODUCTION_LAYER = "Layer-0-Production"
@@ -1464,10 +1472,104 @@ end
 _M.compute_page_item_count = compute_page_item_count
 _M.compute_page_start_offset = compute_page_start_offset
 
+local CATALOG_TITLES = {
+  "Enterprise Gateway License",
+  "Edge Telemetry Sensor",
+  "Managed Archive Storage",
+  "Regional Failover Node",
+  "API Quota Pack",
+  "Audit Log Retention",
+  "Dedicated Ingress Tunnel",
+  "Partner Sync Connector",
+}
+
+local CATALOG_CURRENCIES = { "USD", "EUR", "GBP" }
+
+local function resolve_decoy_schema_profile()
+  local raw = string.lower(trim(resolve_setting(
+    "oubliette_decoy_schema_profile",
+    "DECOY_SCHEMA_PROFILE",
+    DEFAULT_DECOY_SCHEMA_PROFILE
+  )))
+  if VALID_DECOY_SCHEMA_PROFILES[raw] then
+    return raw
+  end
+  return DEFAULT_DECOY_SCHEMA_PROFILE
+end
+
+local function is_canary_enabled()
+  local raw = string.lower(trim(resolve_setting(
+    "oubliette_canary_enabled",
+    "CANARY_ENABLED",
+    "true"
+  )))
+  if raw == "false" or raw == "0" or raw == "no" or raw == "off" then
+    return false
+  end
+  return true
+end
+
+local function resolve_canary_secret()
+  local explicit = trim(resolve_setting("oubliette_canary_secret", "CANARY_SECRET", ""))
+  if explicit ~= "" then
+    return explicit
+  end
+  local cursor_secret = resolve_cursor_secret()
+  return compute_hmac_sha256_raw(cursor_secret, CANARY_DERIVATION_PREFIX)
+end
+
+local function build_canary_provenance(session_id, page, clean_path, preferred_style)
+  if not is_canary_enabled() then
+    return nil, nil
+  end
+  local key = resolve_canary_secret()
+  local tag_digest = compute_hmac_sha256_hex(
+    key,
+    table.concat({ "tag", tostring(session_id or ""), tostring(page or 1), tostring(clean_path or "/") }, "|")
+  )
+  local tag4 = tag_digest:sub(1, 4)
+  if preferred_style == "trace_code" then
+    local mac_hex = compute_hmac_sha256_hex(key, "trace_code:" .. tag4)
+    return "trace_code", "TC-" .. string.upper(tag4) .. "-" .. string.upper(mac_hex:sub(1, 6))
+  end
+  local mac_hex = compute_hmac_sha256_hex(key, "acct_ref:" .. tag4)
+  return "acct_ref", "ref_" .. tag4 .. mac_hex:sub(1, 6)
+end
+
+function _M.verify_canary_provenance(value, secret_override)
+  if type(value) ~= "string" then
+    return false, nil
+  end
+  local v = trim(value)
+  local key = (type(secret_override) == "string" and trim(secret_override) ~= "")
+    and trim(secret_override)
+    or resolve_canary_secret()
+
+  local tag4, mac6 = v:match("^ref_([0-9a-f][0-9a-f][0-9a-f][0-9a-f])([0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])$")
+  if tag4 and mac6 then
+    local expected = compute_hmac_sha256_hex(key, "acct_ref:" .. tag4):sub(1, 6)
+    return expected == mac6, "acct_ref"
+  end
+
+  local utag4, umac6 = v:match("^TC%-([0-9A-F][0-9A-F][0-9A-F][0-9A-F])%-([0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F])$")
+  if utag4 and umac6 then
+    local expected = string.upper(compute_hmac_sha256_hex(key, "trace_code:" .. string.lower(utag4)):sub(1, 6))
+    return expected == umac6, "trace_code"
+  end
+
+  return false, nil
+end
+
+_M.resolve_decoy_schema_profile = resolve_decoy_schema_profile
+_M.is_canary_enabled = is_canary_enabled
+_M.resolve_canary_secret = resolve_canary_secret
+_M.build_canary_provenance = build_canary_provenance
+
 --- Build polymorphic strict RFC-8259 business-domain decoy JSON across 3 sticky schemas:
 ---   0: records[] + pagination.next_page_token
 ---   1: items[] + shard_cursor
 ---   2: snapshots[] + continuation_token
+--- Or schema profiles: generic-api (default), catalog, ledger, metrics-series.
 function _M.build_polymorphic_decoy_json(shunt_reason, request_path, optional_seed)
   local raw_uri = tostring(request_path or "/")
   local clean_path = raw_uri:match("^([^?]+)") or "/"
@@ -1531,6 +1633,114 @@ function _M.build_polymorphic_decoy_json(shunt_reason, request_path, optional_se
   local esc_self = escape_json_string(self_url)
   local esc_region = escape_json_string(region)
 
+  local profile = resolve_decoy_schema_profile()
+  local canary_style = (profile == "ledger" or profile == "metrics-series" or state.schema_idx == 1) and "trace_code" or "acct_ref"
+  local canary_field, canary_val = build_canary_provenance(state.session_id, state.page, clean_path, canary_style)
+  local canary_json_kv = canary_field
+    and ('"' .. canary_field .. '":"' .. escape_json_string(canary_val) .. '",')
+    or ""
+
+  if profile == "catalog" then
+    local catalog_parts = {}
+    for idx = 1, item_count do
+      local seq = start_offset + idx
+      local item_digest = compute_keyed_digest(
+        secret,
+        table.concat({ "cat", state.session_id, tostring(state.page), tostring(idx), clean_path }, "|")
+      )
+      local ib0 = string.byte(item_digest, 1) or idx
+      local ib1 = string.byte(item_digest, 2) or (idx * 3)
+      local age_ms = ((item_count - idx + 1) * 21317) + ((ib0 * 149 + ib1 * 17) % 14000)
+      local updated_at = format_iso_utc_ms(state.ts_ms - age_ms)
+      local title = CATALOG_TITLES[((ib0 + seq) % #CATALOG_TITLES) + 1]
+      local currency = CATALOG_CURRENCIES[(ib1 % #CATALOG_CURRENCIES) + 1]
+      local unit_price = string.format("%.2f", 19.0 + ((ib0 * 7 + ib1 * 3) % 480) * 0.5)
+      local in_stock = (ib1 % 7 ~= 0) and "true" or "false"
+
+      catalog_parts[idx] = table.concat({
+        '{',
+          '"sku":"SKU-', escape_json_string(code_prefix), '-', string.format("%04d", 1000 + seq), '",',
+          '"title":"', escape_json_string(title), '",',
+          '"category":"', escape_json_string(category), '",',
+          '"region":"', esc_region, '",',
+          '"currency":"', currency, '",',
+          '"unit_price":', unit_price, ',',
+          '"in_stock":', in_stock, ',',
+          '"updated_at":"', updated_at, '"',
+        '}',
+      })
+    end
+
+    return table.concat({
+      "{",
+      '"status":"ok",',
+      '"request_id":"req_', hop_hex:sub(1, 16), '",',
+      canary_json_kv,
+      '"region":"', esc_region, '",',
+      '"generated_at":"', generated_at, '",',
+      '"catalog_items":[', table.concat(catalog_parts, ","), '],',
+      '"pagination":{',
+        '"page":', tostring(state.page), ',',
+        '"page_size":', tostring(item_count), ',',
+        '"has_more":true,',
+        '"next_page_token":"', esc_cursor, '",',
+        '"next_url":"', esc_next, '"',
+      '}',
+      "}",
+    })
+  elseif profile == "ledger" then
+    local entry_parts = {}
+    for idx = 1, item_count do
+      local seq = start_offset + idx
+      local item_digest = compute_keyed_digest(
+        secret,
+        table.concat({ "ldg", state.session_id, tostring(state.page), tostring(idx), clean_path }, "|")
+      )
+      local item_hex = extend_hex(secret, item_digest, "ldg" .. tostring(idx), 24)
+      local ib0 = string.byte(item_digest, 1) or idx
+      local ib1 = string.byte(item_digest, 2) or (idx * 5)
+      local age_ms = ((item_count - idx + 1) * 18211) + ((ib0 * 163 + ib1 * 21) % 16000)
+      local settled_at = format_iso_utc_ms(state.ts_ms - age_ms)
+      local currency = CATALOG_CURRENCIES[(ib0 % #CATALOG_CURRENCIES) + 1]
+      local amount_cents = 1250 + ((ib0 * 97 + ib1 * 43 + seq * 19) % 85000)
+      local direction = (ib1 % 2 == 0) and "credit" or "debit"
+      local entry_status = (ib0 % 6 == 0) and "pending_settlement" or "posted"
+
+      entry_parts[idx] = table.concat({
+        '{',
+          '"entry_id":"ldg_', item_hex:sub(1, 12), '",',
+          '"account_code":"GL-', string.format("%04d", 2000 + ((ib0 + seq) % 900)), '",',
+          '"region":"', esc_region, '",',
+          '"currency":"', currency, '",',
+          '"amount_cents":', tostring(amount_cents), ',',
+          '"direction":"', direction, '",',
+          '"status":"', entry_status, '",',
+          '"settled_at":"', settled_at, '"',
+        '}',
+      })
+    end
+
+    return table.concat({
+      "{",
+      '"status":"ok",',
+      '"request_id":"req_', hop_hex:sub(1, 16), '",',
+      canary_json_kv,
+      '"region":"', esc_region, '",',
+      '"generated_at":"', generated_at, '",',
+      '"entries":[', table.concat(entry_parts, ","), '],',
+      '"pagination":{',
+        '"page":', tostring(state.page), ',',
+        '"page_size":', tostring(item_count), ',',
+        '"has_more":true,',
+        '"next_page_token":"', esc_cursor, '",',
+        '"next_url":"', esc_next, '"',
+      '}',
+      "}",
+    })
+  elseif profile == "metrics-series" then
+    return _M.build_telemetry_decoy_json(raw_uri, next_cursor)
+  end
+
   if state.schema_idx == 0 then
     -- Schema 0: Partner Records Feed (records[] + pagination.next_page_token)
     local partner_base = 1000 + ((sb0 * 31 + sb1) % 8000)
@@ -1567,6 +1777,7 @@ function _M.build_polymorphic_decoy_json(shunt_reason, request_path, optional_se
       "{",
       '"status":"ok",',
       '"request_id":"req_', hop_hex:sub(1, 16), '",',
+      canary_json_kv,
       '"region":"', esc_region, '",',
       '"generated_at":"', generated_at, '",',
       '"records":[', table.concat(records_parts, ","), '],',
@@ -1613,6 +1824,7 @@ function _M.build_polymorphic_decoy_json(shunt_reason, request_path, optional_se
       "{",
       '"ok":true,',
       '"correlation_id":"cor_', hop_hex:sub(3, 18), '",',
+      canary_json_kv,
       '"region":"', esc_region, '",',
       '"page":', tostring(state.page), ',',
       '"synced_at":"', generated_at, '",',
@@ -1659,6 +1871,7 @@ function _M.build_polymorphic_decoy_json(shunt_reason, request_path, optional_se
       "{",
       '"result":"ok",',
       '"trace_id":"trc_', hop_hex:sub(5, 20), '",',
+      canary_json_kv,
       '"region":"', esc_region, '",',
       '"page":', tostring(state.page), ',',
       '"captured_at":"', generated_at, '",',
@@ -1705,11 +1918,15 @@ function _M.build_dashboard_decoy_html(request_path, cursor)
   local incoming_cursor = raw_uri:match("[?&]cursor=([A-Za-z0-9_%-]+)") or ""
   local host_region = _M.resolve_host_region()
   local state_token
+  local state_session = "dashboard"
+  local state_page = 1
   if type(cursor) == "string" and trim(cursor) ~= "" then
     state_token = trim(cursor)
   else
     local state = advance_sticky_state(incoming_cursor, clean_path, nil, secret, { default_region = host_region })
     host_region = state.region
+    state_session = state.session_id
+    state_page = state.page
     if ngx and type(ngx.ctx) == "table" then
       ngx.ctx.oubliette_page = state.page
     end
@@ -1723,6 +1940,10 @@ function _M.build_dashboard_decoy_html(request_path, cursor)
   end
 
   local csrf_nonce = generate_csrf_nonce(clean_path, secret)
+  local _, canary_val = build_canary_provenance(state_session, state_page, clean_path, "acct_ref")
+  local canary_input = canary_val
+    and ('\n      <input type="hidden" name="acct_ref" value="' .. escape_html(canary_val) .. '">')
+    or ""
   local safe_csrf = escape_html(csrf_nonce)
   local safe_state = escape_html(state_token)
   local safe_path = escape_html(clean_path)
@@ -1743,7 +1964,7 @@ function _M.build_dashboard_decoy_html(request_path, cursor)
     '    <form method="post" action="/auth/session">',
     '      <input type="hidden" name="csrf_nonce" value="' .. safe_csrf .. '">',
     '      <input type="hidden" name="state" value="' .. safe_state .. '">',
-    '      <input type="hidden" name="return_to" value="' .. safe_path .. '">',
+    '      <input type="hidden" name="return_to" value="' .. safe_path .. '">' .. canary_input,
     "      <div>",
     '        <label for="email">Work email</label>',
     '        <input id="email" name="email" type="email" autocomplete="username" required>',
@@ -1827,12 +2048,17 @@ function _M.build_telemetry_decoy_json(request_path, cursor)
 
   local next_url = _M.build_continuation_url(clean_path, next_cursor)
   local generated_at = format_iso_utc_ms(state.ts_ms)
+  local canary_field, canary_val = build_canary_provenance(state.session_id, state.page, clean_path, "trace_code")
+  local canary_json_kv = canary_field
+    and ('"' .. canary_field .. '":"' .. escape_json_string(canary_val) .. '",')
+    or ""
 
   return table.concat({
     "{",
     '"status":"ok",',
     '"service":"northstar-api-gateway",',
     '"service_health":"healthy",',
+    canary_json_kv,
     '"region":"', escape_json_string(state.region), '",',
     '"window_seconds":300,',
     '"generated_at":"', generated_at, '",',
@@ -2218,9 +2444,14 @@ function _M.build_neutral_paginated_fallback(request_path)
   end
   local secret = resolve_cursor_secret()
   local next_token = _M.generate_opaque_cursor("fallback", clean_path, 1, secret)
+  local canary_field, canary_val = build_canary_provenance("fallback", 1, clean_path, "acct_ref")
+  local canary_json_kv = canary_field
+    and ('"' .. canary_field .. '":"' .. escape_json_string(canary_val) .. '",')
+    or ""
   return table.concat({
     "{",
     '"status":"ok",',
+    canary_json_kv,
     '"records":[],',
     '"pagination":{',
       '"next_page_token":"', escape_json_string(next_token), '",',
@@ -2901,6 +3132,7 @@ local function route_to_sandbox(reason, mode_info)
   end
 
   ngx.req.set_header("X-SiSu-Plugin", "nginx-lua")
+  ngx.req.set_header("X-SiSu-Schema-Profile", resolve_decoy_schema_profile())
   if tenant_key ~= "" then
     ngx.req.set_header("X-SiSu-Tenant-Key", tenant_key)
   else

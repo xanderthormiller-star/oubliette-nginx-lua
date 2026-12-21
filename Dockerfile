@@ -19,8 +19,8 @@ RUN apk add --no-cache ca-certificates \
 FROM openresty/openresty:1.25.3.2-alpine AS runtime
 
 LABEL org.opencontainers.image.title="oubliette-nginx-lua" \
-      org.opencontainers.image.version="1.5.0" \
-      org.opencontainers.image.description="Oubliette v1.5.0 OpenResty / NGINX Lua edge shunt (SiSu)" \
+      org.opencontainers.image.version="1.6.0" \
+      org.opencontainers.image.description="Oubliette v1.6.0 OpenResty / NGINX Lua edge shunt (SiSu)" \
       org.opencontainers.image.licenses="MIT"
 
 RUN apk add --no-cache ca-certificates \
