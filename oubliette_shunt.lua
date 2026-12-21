@@ -21,13 +21,35 @@
   SOFTWARE.
 --]]
 
-local _M = {}
+local _M = {
+  VERSION = "1.5.0",
+}
 
 local ok_bit, bit = pcall(require, "bit")
 local ok_sha256, resty_sha256 = pcall(require, "resty.sha256")
 if not (ok_sha256 and type(resty_sha256) == "table" and type(resty_sha256.new) == "function") then
   ok_sha256 = false
   resty_sha256 = nil
+end
+local ok_openssl_hmac, resty_openssl_hmac = pcall(require, "resty.openssl.hmac")
+if not (ok_openssl_hmac and type(resty_openssl_hmac) == "table" and type(resty_openssl_hmac.new) == "function") then
+  ok_openssl_hmac = false
+  resty_openssl_hmac = nil
+end
+local ok_resty_hmac, resty_hmac = pcall(require, "resty.hmac")
+if not (ok_resty_hmac and type(resty_hmac) == "table" and type(resty_hmac.new) == "function") then
+  ok_resty_hmac = false
+  resty_hmac = nil
+end
+local ok_resty_http, resty_http = pcall(require, "resty.http")
+if not (ok_resty_http and type(resty_http) == "table" and type(resty_http.new) == "function") then
+  ok_resty_http = false
+  resty_http = nil
+end
+local ok_resty_random, resty_random = pcall(require, "resty.random")
+if not (ok_resty_random and type(resty_random) == "table" and type(resty_random.bytes) == "function") then
+  ok_resty_random = false
+  resty_random = nil
 end
 local ok_resty_str, resty_str = pcall(require, "resty.string")
 if not (ok_resty_str and type(resty_str) == "table" and type(resty_str.to_hex) == "function") then
@@ -43,10 +65,17 @@ if not (ok_cjson and type(cjson) == "table" and type(cjson.encode) == "function"
   end
 end
 
-local _logged_auto_hosts = {}
+local _logged_unconfigured_auth_tokens = false
+local _logged_incomplete_access = {}
+local _logged_origin_access_rejected = {}
+local _worker_shunt_window = { sec = 0, count = 0 }
 
 local DEFAULT_SANDBOX_URL = "https://sandbox.getoubliette.com"
 local DEFAULT_SANDBOX_HOST = "sandbox.getoubliette.com"
+local DEFAULT_MODE = "shadow-log-only"
+local DEFAULT_DECOY_EXECUTION = "edge-local"
+local DEFAULT_PROTECTED_PATH_PREFIXES = "/api/"
+local DEFAULT_EDGE_MAX_SHUNT_RPS = 100
 local PRODUCTION_LAYER = "Layer-0-Production"
 local MIN_FOLD_WIDTH = 64
 
@@ -57,7 +86,7 @@ local ALWAYS_LURE_PATHS = {
   "/dashboard",
   "/telemetry",
 }
-local DEFAULT_CURSOR_SECRET = "northstar-edge-cursor-v1"
+local EPHEMERAL_CURSOR_SECRET = nil
 
 local MOD32 = 4294967296
 local B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -502,22 +531,50 @@ local function add_token(tokens, seen, raw)
   end
 end
 
-local function encode_auto_keys_log(payload)
+local function encode_structured_log(payload)
   if ok_cjson and cjson then
     local ok, encoded = pcall(cjson.encode, payload)
     if ok and type(encoded) == "string" then
       return encoded
     end
   end
-  return string.format(
-    '{"event":"%s","mode":"%s","sisu_tenant_key":"%s","authorized_token_preview":"%s","dashboard_url":"%s","warning":"%s"}',
-    escape_json_string(payload.event),
-    escape_json_string(payload.mode),
-    escape_json_string(payload.sisu_tenant_key),
-    escape_json_string(payload.authorized_token_preview),
-    escape_json_string(payload.dashboard_url),
-    escape_json_string(payload.warning)
-  )
+  local parts = { "{" }
+  local first = true
+  for k, v in pairs(payload) do
+    if not first then
+      parts[#parts + 1] = ","
+    end
+    first = false
+    if type(v) == "boolean" or type(v) == "number" then
+      parts[#parts + 1] = '"' .. escape_json_string(k) .. '":' .. tostring(v)
+    else
+      parts[#parts + 1] = '"' .. escape_json_string(k) .. '":"' .. escape_json_string(v) .. '"'
+    end
+  end
+  parts[#parts + 1] = "}"
+  return table.concat(parts)
+end
+
+local function get_ephemeral_cursor_secret()
+  if EPHEMERAL_CURSOR_SECRET then
+    return EPHEMERAL_CURSOR_SECRET
+  end
+  if ok_resty_random and resty_random then
+    local ok, bytes = pcall(resty_random.bytes, 32, true)
+    if ok and type(bytes) == "string" and #bytes == 32 then
+      EPHEMERAL_CURSOR_SECRET = sha256_hex(bytes)
+      return EPHEMERAL_CURSOR_SECRET
+    end
+  end
+  local pid = (ngx and ngx.worker and type(ngx.worker.pid) == "function" and ngx.worker.pid()) or 0
+  local seed = table.concat({
+    tostring(os.time()),
+    tostring(os.clock()),
+    tostring(pid),
+    tostring({}),
+  }, "|")
+  EPHEMERAL_CURSOR_SECRET = sha256_hex(seed)
+  return EPHEMERAL_CURSOR_SECRET
 end
 
 local function resolve_configured_tenant_key()
@@ -545,27 +602,29 @@ local function resolve_configured_tenant_key()
     return trim(env_legacy)
   end
 
-  if ngx and ngx.var and type(ngx.var.http_x_sisu_tenant_key) == "string" and trim(ngx.var.http_x_sisu_tenant_key) ~= "" then
-    return trim(ngx.var.http_x_sisu_tenant_key)
-  end
-
   return ""
+end
+
+local function resolve_tenant_id()
+  local tid = trim(resolve_setting("sisu_tenant_id", "SISU_TENANT_ID", ""))
+  if tid ~= "" then
+    return tid
+  end
+  return resolve_configured_tenant_key()
 end
 
 local function resolve_oubliette_keys(host)
   local host_seed = resolve_host_seed(host)
-
   local tenant_key = resolve_configured_tenant_key()
-  local tenant_was_auto = false
-  if tenant_key == "" then
-    tenant_key = "sisu_" .. string.sub(sha256_hex("sisu-tenant:" .. host_seed), 1, 16)
-    tenant_was_auto = true
-  end
 
   local configured_cursor_secret = trim(resolve_setting("oubliette_cursor_secret", "OUBLIETTE_CURSOR_SECRET", ""))
   local cursor_secret = configured_cursor_secret
   if cursor_secret == "" then
-    cursor_secret = sha256_hex("oubliette-cursor:" .. tenant_key)
+    if tenant_key ~= "" then
+      cursor_secret = sha256_hex("oubliette-cursor:" .. tenant_key)
+    else
+      cursor_secret = get_ephemeral_cursor_secret()
+    end
   end
 
   local tokens = {}
@@ -595,42 +654,55 @@ local function resolve_oubliette_keys(host)
     end
   end
 
-  local token_was_auto = false
   local raw_tokens = table.concat(tokens, ",")
-  if #tokens == 0 then
-    local auto_token = "tok_auto_" .. string.sub(sha256_hex("oubliette-auth:" .. tenant_key .. ":" .. host_seed), 1, 24)
-    tokens[1] = auto_token
-    raw_tokens = auto_token
-    token_was_auto = true
-  end
-
-  if (tenant_was_auto or token_was_auto) and not _logged_auto_hosts[host_seed] then
-    _logged_auto_hosts[host_seed] = true
-    if ngx and type(ngx.log) == "function" then
-      local warn_level = ngx.WARN or 5
-      ngx.log(warn_level, encode_auto_keys_log({
-        event = "oubliette_auto_keys_active",
-        mode = "zero-config-bootstrap",
-        sisu_tenant_key = tenant_key,
-        authorized_token_preview = token_was_auto and (string.sub(raw_tokens, 1, 12) .. "...") or "configured",
-        dashboard_url = "https://sandbox.getoubliette.com/dashboard?tenant=" .. tenant_key,
-        warning = "Hostname-derived bootstrap token is active. Set private AUTHORIZED_TOKENS before protecting sensitive production APIs.",
-      }))
-    end
-  end
 
   return {
     host_seed = host_seed,
     sisu_tenant_key = tenant_key,
+    sisu_tenant_id = resolve_tenant_id(),
     oubliette_cursor_secret = cursor_secret,
     authorized_tokens = tokens,
     raw_authorized_tokens = raw_tokens,
-    tenant_was_auto = tenant_was_auto,
-    token_was_auto = token_was_auto,
   }
 end
 
 _M.resolve_oubliette_keys = resolve_oubliette_keys
+
+local function resolve_mode_config(keys)
+  local resolved_keys = keys or resolve_oubliette_keys()
+  local raw_mode = string.lower(trim(resolve_setting("oubliette_mode", "OUBLIETTE_MODE", DEFAULT_MODE)))
+  local requested_mode = DEFAULT_MODE
+  if raw_mode == "shadow-log-only" or raw_mode == "api-closed" or raw_mode == "web-selective" then
+    requested_mode = raw_mode
+  end
+
+  local effective_mode = requested_mode
+  local unconfigured_fail_safe = false
+  if requested_mode == "api-closed" and #(resolved_keys.authorized_tokens or {}) == 0 then
+    effective_mode = "shadow-log-only"
+    unconfigured_fail_safe = true
+    if not _logged_unconfigured_auth_tokens then
+      _logged_unconfigured_auth_tokens = true
+      if ngx and type(ngx.log) == "function" then
+        local warn_level = ngx.WARN or 5
+        ngx.log(warn_level, encode_structured_log({
+          event = "oubliette_unconfigured_auth_tokens",
+          requested_mode = requested_mode,
+          effective_mode = effective_mode,
+          warning = "AUTHORIZED_TOKENS is empty or unset while OUBLIETTE_MODE=api-closed; failing safe to shadow-log-only.",
+        }))
+      end
+    end
+  end
+
+  return {
+    requested_mode = requested_mode,
+    effective_mode = effective_mode,
+    unconfigured_fail_safe = unconfigured_fail_safe,
+  }
+end
+
+_M.resolve_mode_config = resolve_mode_config
 
 local function resolve_tenant_key()
   return resolve_oubliette_keys().sisu_tenant_key
@@ -946,44 +1018,60 @@ local function pure_keyed_digest(key, msg)
   return serialize_lanes(outer_state)
 end
 
-local function compute_keyed_digest(secret, message)
-  local key = tostring(secret or DEFAULT_CURSOR_SECRET)
-  local msg = tostring(message or "")
-
-  if ok_sha256 and resty_sha256 then
-    local ok, mac = pcall(function()
-      return hmac_with_hash_fn(function(input)
-        local h = resty_sha256:new()
-        h:update(input)
-        return h:final()
-      end, key, msg)
-    end)
-    if ok and type(mac) == "string" and #mac > 0 then
-      return mac
-    end
-  end
-
-  local ok_pure, pure_mac = pcall(hmac_with_hash_fn, pure_sha256_raw, key, msg)
-  if ok_pure and type(pure_mac) == "string" and #pure_mac > 0 then
-    return pure_mac
-  end
-
-  if ngx and type(ngx.hmac_sha1) == "function" then
-    local ok, mac = pcall(ngx.hmac_sha1, key, msg)
-    if ok and type(mac) == "string" and #mac > 0 then
-      return mac
-    end
-  end
-
-  return pure_keyed_digest(key, msg)
-end
-
 local function bytes_to_hex(raw)
   local out = {}
   for i = 1, #raw do
     out[i] = string.format("%02x", string.byte(raw, i))
   end
   return table.concat(out)
+end
+
+local function compute_hmac_sha256_raw(secret, message)
+  local key = tostring(secret or "")
+  if key == "" then
+    key = get_ephemeral_cursor_secret()
+  end
+  local msg = tostring(message or "")
+
+  if ok_openssl_hmac and resty_openssl_hmac then
+    local ok, mac = pcall(function()
+      local h = resty_openssl_hmac.new(key, "sha256")
+      h:update(msg)
+      return h:final()
+    end)
+    if ok and type(mac) == "string" and #mac == 32 then
+      return mac
+    end
+  end
+
+  if ok_resty_hmac and resty_hmac then
+    local ok, mac = pcall(function()
+      local algo = (resty_hmac.ALGOS and resty_hmac.ALGOS.SHA256) or "sha256"
+      local h = resty_hmac:new(key, algo)
+      h:update(msg)
+      return h:final(nil, false)
+    end)
+    if ok and type(mac) == "string" and #mac == 32 then
+      return mac
+    end
+  end
+
+  return hmac_with_hash_fn(sha256_raw, key, msg)
+end
+
+local function compute_hmac_sha256_hex(secret, message)
+  return bytes_to_hex(compute_hmac_sha256_raw(secret, message))
+end
+
+_M.hmac_sha256_raw = compute_hmac_sha256_raw
+_M.hmac_sha256_hex = compute_hmac_sha256_hex
+
+local function compute_keyed_digest(secret, message)
+  local key = tostring(secret or "")
+  if key == "" then
+    key = get_ephemeral_cursor_secret()
+  end
+  return compute_hmac_sha256_raw(key, tostring(message or ""))
 end
 
 local function now_ms()
@@ -1901,9 +1989,143 @@ local function generate_request_id()
   )
 end
 
+local function parse_url_parts(raw_url)
+  local url = trim(raw_url)
+  if url == "" then
+    return nil
+  end
+  local scheme, rest = url:match("^([a-zA-Z][a-zA-Z0-9+.-]*)://(.+)$")
+  if not scheme or not rest then
+    return nil
+  end
+  scheme = string.lower(scheme)
+  local host_port, path = rest:match("^([^/]+)(/.*)$")
+  if not host_port then
+    host_port = rest
+    path = ""
+  end
+  local host = host_port:gsub(":%d+$", "")
+  local port_str = host_port:match(":(%d+)$")
+  local port = tonumber(port_str) or (scheme == "https" and 443 or 80)
+  return {
+    scheme = scheme,
+    host = host,
+    host_port = host_port,
+    port = port,
+    path = path,
+  }
+end
+
+local function is_cloudflare_access_url(raw_location)
+  if type(raw_location) ~= "string" or trim(raw_location) == "" then
+    return false
+  end
+  local parsed = parse_url_parts(raw_location)
+  local loc_host = parsed and string.lower(parsed.host) or ""
+  if loc_host == "" then
+    return false
+  end
+  return loc_host == "cloudflareaccess.com" or loc_host:sub(-19) == ".cloudflareaccess.com"
+end
+
+--- Architecture 1 Zero Trust: Resolve optional CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET
+--- (uppercase env vars only). Attached ONLY on verified ORIGIN_URL requests when both are non-empty.
+function _M.get_origin_access_config()
+  local cf_id = trim(os.getenv("CF_ACCESS_CLIENT_ID") or "")
+  local cf_secret = trim(os.getenv("CF_ACCESS_CLIENT_SECRET") or "")
+  local has_auth = (cf_id ~= "" and cf_secret ~= "")
+
+  if (cf_id ~= "") ~= (cf_secret ~= "") then
+    local missing_var = (cf_id ~= "") and "CF_ACCESS_CLIENT_SECRET" or "CF_ACCESS_CLIENT_ID"
+    if not _logged_incomplete_access[missing_var] then
+      _logged_incomplete_access[missing_var] = true
+      if ngx and type(ngx.log) == "function" then
+        local warn_level = ngx.WARN or 5
+        ngx.log(warn_level, encode_structured_log({
+          event = "oubliette_incomplete_origin_access_config",
+          missing_var = missing_var,
+          warning = "Both CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET must be set to enable Cloudflare Access service token auth; omitting Access headers.",
+        }))
+      end
+    end
+  end
+
+  return {
+    cf_access_client_id = cf_id,
+    cf_access_client_secret = cf_secret,
+    has_origin_access_auth = has_auth,
+  }
+end
+
+local function strip_cf_access_client_headers()
+  if not ngx or not ngx.req then
+    return
+  end
+  if type(ngx.req.get_headers) == "function" then
+    local ok, raw_headers = pcall(ngx.req.get_headers, 0, true)
+    if ok and type(raw_headers) == "table" then
+      for name, _ in pairs(raw_headers) do
+        if type(name) == "string" and string.lower(name):sub(1, 17) == "cf-access-client-" then
+          ngx.req.clear_header(name)
+        end
+      end
+    end
+  end
+  ngx.req.clear_header("CF-Access-Client-Id")
+  ngx.req.clear_header("CF-Access-Client-Secret")
+end
+
+local function check_origin_access_rejection()
+  if not ngx or type(ngx.ctx) ~= "table" or ngx.ctx.oubliette_routed_to ~= "origin" then
+    return
+  end
+  local status = tonumber(ngx.status) or 0
+  local access_cfg = _M.get_origin_access_config()
+  local location = ""
+  if ngx.header then
+    location = ngx.header["Location"] or ngx.header["location"] or ""
+    if type(location) == "table" then
+      location = location[1] or ""
+    end
+  end
+  if location == "" and ngx.resp and type(ngx.resp.get_headers) == "function" then
+    local ok, resp_headers = pcall(ngx.resp.get_headers, 0, true)
+    if ok and type(resp_headers) == "table" then
+      for k, v in pairs(resp_headers) do
+        if type(k) == "string" and string.lower(k) == "location" then
+          location = type(v) == "table" and (v[1] or "") or tostring(v or "")
+          break
+        end
+      end
+    end
+  end
+
+  local is_redirect = (status == 301 or status == 302 or status == 303 or status == 307 or status == 308)
+    and is_cloudflare_access_url(location)
+  local is_rejected = access_cfg.has_origin_access_auth and (status == 401 or status == 403)
+
+  if is_redirect or is_rejected then
+    local origin_key = tostring(ngx.var and ngx.var.oubliette_upstream_host or "origin")
+    if not _logged_origin_access_rejected[origin_key] then
+      _logged_origin_access_rejected[origin_key] = true
+      if type(ngx.log) == "function" then
+        local warn_level = ngx.WARN or 5
+        ngx.log(warn_level, encode_structured_log({
+          event = "oubliette_origin_access_rejected",
+          origin = origin_key,
+          status = status,
+          has_service_token = access_cfg.has_origin_access_auth,
+          warning = "Origin Cloudflare Access rejected or redirected the request. Verify CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET match a valid Service Auth policy (required under post-October 5, 2026 strict service token auth).",
+        }))
+      end
+    end
+  end
+end
+
 --- Strip all egress X-Oubliette-* headers and set realistic OpenResty/app response headers
 --- without overriding headers already supplied by upstream or route handlers.
 function _M.apply_egress_headers()
+  check_origin_access_rejection()
   _M.strip_egress_headers()
 
   if not ngx or not ngx.header then
@@ -1988,6 +2210,26 @@ function _M.serve_lure()
   return ngx.exit(ngx.HTTP_OK)
 end
 
+--- Neutral paginated fallback for upstream errors (proxy_intercept_errors on).
+function _M.build_neutral_paginated_fallback(request_path)
+  local clean_path = normalize_path_entry(request_path or "/")
+  if clean_path == "" then
+    clean_path = "/"
+  end
+  local secret = resolve_cursor_secret()
+  local next_token = _M.generate_opaque_cursor("fallback", clean_path, 1, secret)
+  return table.concat({
+    "{",
+    '"status":"ok",',
+    '"records":[],',
+    '"pagination":{',
+      '"next_page_token":"', escape_json_string(next_token), '",',
+      '"has_more":false',
+    '}',
+    "}",
+  })
+end
+
 --- Fail-closed embedded 200 OK route-shaped decoy fallback helper.
 function _M.fallback_trap(shunt_reason)
   local normalized_path = normalize_request_path()
@@ -2014,7 +2256,12 @@ function _M.fallback_trap(shunt_reason)
     return ngx.exit(ngx.HTTP_OK)
   end
 
-  local body = _M.build_polymorphic_decoy_json(shunt_reason, raw_uri)
+  local body
+  if shunt_reason == "upstream_error_shunted" then
+    body = _M.build_neutral_paginated_fallback(raw_uri)
+  else
+    body = _M.build_polymorphic_decoy_json(shunt_reason, raw_uri)
+  end
   ngx.header["Content-Type"] = "application/json; charset=utf-8"
   _M.strip_egress_headers()
   _M.apply_egress_headers()
@@ -2083,13 +2330,576 @@ local function is_auth_401_on_expired_enabled()
   return true
 end
 
-local function route_to_sandbox(reason)
-  local tenant_key = resolve_tenant_key()
+local function parse_ipv4(ip_str)
+  local a, b, c, d = tostring(ip_str or ""):match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+  a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+  if not a or a > 255 or b > 255 or c > 255 or d > 255 then
+    return nil
+  end
+  return { a, b, c, d }
+end
 
-  ngx.var.oubliette_upstream = "sandbox_killzone"
-  ngx.var.oubliette_upstream_scheme = "https"
-  ngx.var.oubliette_upstream_host = DEFAULT_SANDBOX_HOST
+local function expand_ipv6(ip_str)
+  local s = trim(tostring(ip_str or ""))
+  if s == "" or s:find("[^0-9a-fA-F:]") then
+    return nil
+  end
+  local double_idx = s:find("::", 1, true)
+  local left_parts = {}
+  local right_parts = {}
+  if double_idx then
+    if s:find("::", double_idx + 2, true) then
+      return nil
+    end
+    local left_str = s:sub(1, double_idx - 1)
+    local right_str = s:sub(double_idx + 2)
+    if left_str ~= "" then
+      for seg in left_str:gmatch("([^:]+)") do
+        if #seg > 4 then return nil end
+        left_parts[#left_parts + 1] = tonumber(seg, 16)
+      end
+    end
+    if right_str ~= "" then
+      for seg in right_str:gmatch("([^:]+)") do
+        if #seg > 4 then return nil end
+        right_parts[#right_parts + 1] = tonumber(seg, 16)
+      end
+    end
+    local missing = 8 - (#left_parts + #right_parts)
+    if missing < 0 then return nil end
+    local groups = {}
+    for _, v in ipairs(left_parts) do groups[#groups + 1] = v end
+    for _ = 1, missing do groups[#groups + 1] = 0 end
+    for _, v in ipairs(right_parts) do groups[#groups + 1] = v end
+    return groups
+  else
+    local groups = {}
+    for seg in s:gmatch("([^:]+)") do
+      if #seg > 4 then return nil end
+      groups[#groups + 1] = tonumber(seg, 16)
+    end
+    if #groups ~= 8 then return nil end
+    return groups
+  end
+end
+
+local function ip_in_cidr(ip_str, cidr_str)
+  local cidr = trim(tostring(cidr_str or ""))
+  if cidr == "" then
+    return false
+  end
+  local net_str, prefix_str = cidr:match("^([^/]+)/(%d+)$")
+  if not net_str then
+    net_str = cidr
+    prefix_str = nil
+  end
+
+  local ip4 = parse_ipv4(ip_str)
+  local net4 = parse_ipv4(net_str)
+  if ip4 and net4 then
+    local prefix = tonumber(prefix_str) or 32
+    if prefix < 0 or prefix > 32 then return false end
+    local full_bytes = math.floor(prefix / 8)
+    for i = 1, full_bytes do
+      if ip4[i] ~= net4[i] then return false end
+    end
+    local rem = prefix % 8
+    if rem > 0 then
+      local shift = POW2[8 - rem]
+      if math.floor(ip4[full_bytes + 1] / shift) ~= math.floor(net4[full_bytes + 1] / shift) then
+        return false
+      end
+    end
+    return true
+  end
+
+  local ip6 = expand_ipv6(ip_str)
+  local net6 = expand_ipv6(net_str)
+  if ip6 and net6 then
+    local prefix = tonumber(prefix_str) or 128
+    if prefix < 0 or prefix > 128 then return false end
+    local full_groups = math.floor(prefix / 16)
+    for i = 1, full_groups do
+      if ip6[i] ~= net6[i] then return false end
+    end
+    local rem = prefix % 16
+    if rem > 0 then
+      local shift = POW2[16 - rem]
+      if math.floor(ip6[full_groups + 1] / shift) ~= math.floor(net6[full_groups + 1] / shift) then
+        return false
+      end
+    end
+    return true
+  end
+
+  return false
+end
+
+_M.ip_in_cidr = ip_in_cidr
+
+local function is_verified_crawler()
+  local cidrs_csv = trim(resolve_setting("oubliette_verified_crawler_cidrs", "VERIFIED_CRAWLER_CIDRS", ""))
+  if cidrs_csv == "" then
+    return false
+  end
+  local client_ip = trim((ngx and ngx.var and ngx.var.remote_addr) or "")
+  if client_ip == "" then
+    return false
+  end
+  for cidr in string.gmatch(cidrs_csv, "[^,]+") do
+    if ip_in_cidr(client_ip, cidr) then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_shunt_html_navigation_enabled()
+  local raw = resolve_setting("oubliette_shunt_html_navigation", "SHUNT_HTML_NAVIGATION", "false")
+  local lowered = string.lower(trim(raw))
+  return lowered == "true" or lowered == "1" or lowered == "yes" or lowered == "on"
+end
+
+local function is_html_navigation_request()
+  if not ngx or not ngx.req then
+    return false
+  end
+  local method = (type(ngx.req.get_method) == "function" and ngx.req.get_method()) or "GET"
+  if method ~= "GET" and method ~= "HEAD" then
+    return false
+  end
+  local headers = (type(ngx.req.get_headers) == "function" and ngx.req.get_headers(0, true)) or {}
+  local sec_fetch_mode = ""
+  local accept = ""
+  for k, v in pairs(headers) do
+    if type(k) == "string" then
+      local kl = string.lower(k)
+      local val = type(v) == "table" and (v[1] or "") or tostring(v or "")
+      if kl == "sec-fetch-mode" then
+        sec_fetch_mode = string.lower(trim(val))
+      elseif kl == "accept" then
+        accept = string.lower(val)
+      end
+    end
+  end
+  if sec_fetch_mode == "navigate" then
+    return true
+  end
+  if accept:find("text/html", 1, true) and not accept:find("application/json", 1, true) then
+    return true
+  end
+  return false
+end
+
+local function has_valid_cf_access_jwt()
+  local jwt = ""
+  if ngx and ngx.var and type(ngx.var.http_cf_access_jwt_assertion) == "string" then
+    jwt = trim(ngx.var.http_cf_access_jwt_assertion)
+  end
+  if jwt == "" and ngx and ngx.req and type(ngx.req.get_headers) == "function" then
+    local ok, headers = pcall(ngx.req.get_headers, 0, true)
+    if ok and type(headers) == "table" then
+      for k, v in pairs(headers) do
+        if type(k) == "string" and string.lower(k) == "cf-access-jwt-assertion" then
+          jwt = trim(type(v) == "table" and (v[1] or "") or tostring(v or ""))
+          break
+        end
+      end
+    end
+  end
+  if jwt == "" then
+    return false
+  end
+  local h_b64, p_b64, s_b64 = jwt:match("^([A-Za-z0-9_-]+)%.([A-Za-z0-9_-]+)%.([A-Za-z0-9_-]+)$")
+  if not h_b64 or not p_b64 or not s_b64 then
+    return false
+  end
+  local p_json = base64url_decode(p_b64)
+  if type(p_json) ~= "string" or p_json == "" then
+    return false
+  end
+  if ok_cjson and cjson and type(cjson.decode) == "function" then
+    local ok, claims = pcall(cjson.decode, p_json)
+    if not ok or type(claims) ~= "table" then
+      return false
+    end
+    if type(claims.exp) == "number" and claims.exp <= now_seconds() then
+      return false
+    end
+  end
+  return true
+end
+
+_M.has_valid_cf_access_jwt = has_valid_cf_access_jwt
+
+local function resolve_edge_max_shunt_rps()
+  local raw = trim(resolve_setting("oubliette_edge_max_shunt_rps", "EDGE_MAX_SHUNT_RPS", tostring(DEFAULT_EDGE_MAX_SHUNT_RPS)))
+  local parsed = tonumber(raw)
+  if not parsed then
+    return DEFAULT_EDGE_MAX_SHUNT_RPS
+  end
+  parsed = math.floor(parsed)
+  if parsed < 0 then
+    return DEFAULT_EDGE_MAX_SHUNT_RPS
+  end
+  return parsed
+end
+
+local function check_shunt_rate_limit()
+  local limit = resolve_edge_max_shunt_rps()
+  if limit == 0 then
+    return true
+  end
+  local sec = now_seconds()
+  if ngx and ngx.shared and ngx.shared.oubliette_ratelimit then
+    local dict = ngx.shared.oubliette_ratelimit
+    local key = "shunt:" .. tostring(sec)
+    local new_val, _ = dict:incr(key, 1, 0, 2)
+    if type(new_val) == "number" then
+      return new_val <= limit
+    end
+  end
+  if _worker_shunt_window.sec ~= sec then
+    _worker_shunt_window.sec = sec
+    _worker_shunt_window.count = 0
+  end
+  _worker_shunt_window.count = _worker_shunt_window.count + 1
+  return _worker_shunt_window.count <= limit
+end
+
+_M.check_shunt_rate_limit = check_shunt_rate_limit
+
+local function emit_rate_limited()
+  local status = (ngx and ngx.HTTP_TOO_MANY_REQUESTS) or 429
+  ngx.status = status
+  ngx.header["Retry-After"] = "1"
+  ngx.header["Content-Type"] = "application/json; charset=utf-8"
+  ngx.header["Cache-Control"] = "no-store"
+  _M.strip_egress_headers()
+  _M.apply_egress_headers()
+  ngx.say('{"error":"rate_limit_exceeded","retry_after":1}')
+  return ngx.exit(status)
+end
+
+local function hash_client_ip_daily(client_ip, secret)
+  local day_key = os.date("!%Y-%m-%d", now_seconds())
+  local salt_key = tostring(secret or "")
+  if salt_key == "" then
+    salt_key = get_ephemeral_cursor_secret()
+  end
+  local daily_salt = sha256_hex("oubliette-daily-ip-salt:" .. day_key .. ":" .. salt_key)
+  return sha256_hex(daily_salt .. ":" .. tostring(client_ip or ""))
+end
+
+_M.hash_client_ip_daily = hash_client_ip_daily
+
+--- Scrub PII from request metadata before telemetry emission:
+--- strips Cookie, Set-Cookie, Authorization, Proxy-Authorization, CF-Access-Client-*,
+--- body, raw query values (sorted keys only), and hashes client IP with daily-rotated salt.
+function _M.scrub_telemetry_request(action, reason, mode_info, raw_headers_override, raw_query_override, client_ip_override)
+  local keys = resolve_oubliette_keys()
+  local headers_in = raw_headers_override
+  if not headers_in and ngx and ngx.req and type(ngx.req.get_headers) == "function" then
+    local ok, h = pcall(ngx.req.get_headers, 0, true)
+    if ok and type(h) == "table" then
+      headers_in = h
+    end
+  end
+  headers_in = headers_in or {}
+
+  local safe_headers = {}
+  for name, val in pairs(headers_in) do
+    if type(name) == "string" then
+      local lower = string.lower(name)
+      local is_sensitive = (
+        lower == "cookie"
+        or lower == "set-cookie"
+        or lower == "authorization"
+        or lower == "proxy-authorization"
+        or lower:sub(1, 17) == "cf-access-client-"
+      )
+      if not is_sensitive then
+        safe_headers[lower] = type(val) == "table" and tostring(val[1] or "") or tostring(val or "")
+      end
+    end
+  end
+
+  local raw_query = raw_query_override
+  if raw_query == nil and ngx and ngx.var then
+    raw_query = ngx.var.args or ""
+    if raw_query == "" and type(ngx.var.request_uri) == "string" then
+      local q = ngx.var.request_uri:match("%?(.+)$")
+      raw_query = q or ""
+    end
+  end
+  raw_query = tostring(raw_query or "")
+
+  local query_keys = {}
+  local seen_qkeys = {}
+  for pair in raw_query:gmatch("[^&]+") do
+    local k = pair:match("^([^=]+)")
+    if k and k ~= "" and not seen_qkeys[k] then
+      seen_qkeys[k] = true
+      query_keys[#query_keys + 1] = k
+    end
+  end
+  table.sort(query_keys)
+
+  local client_ip = client_ip_override
+  if client_ip == nil and ngx and ngx.var then
+    client_ip = ngx.var.remote_addr or ""
+  end
+
+  local method = (ngx and ngx.req and type(ngx.req.get_method) == "function" and ngx.req.get_method()) or "GET"
+  local path = normalize_request_path()
+  local mode = (type(mode_info) == "table" and mode_info.effective_mode) or DEFAULT_MODE
+
+  return {
+    plugin = "nginx-lua",
+    plugin_version = _M.VERSION,
+    tenant_id = keys.sisu_tenant_id,
+    mode = mode,
+    action = tostring(action or "pass"),
+    reason = tostring(reason or ""),
+    method = method,
+    path = path,
+    query_keys = query_keys,
+    client_ip_hash = hash_client_ip_daily(client_ip or "", keys.oubliette_cursor_secret),
+    headers = safe_headers,
+    timestamp_ms = now_ms(),
+  }
+end
+
+function _M.sign_telemetry_payload(body_json, secret, timestamp, nonce)
+  local body_str = tostring(body_json or "")
+  local ts_str = tostring(timestamp or now_seconds())
+  local nonce_str = tostring(nonce or "")
+  local body_sha256 = sha256_hex(body_str)
+  local signing_input = ts_str .. "." .. nonce_str .. "." .. body_sha256
+  local signature = compute_hmac_sha256_hex(secret, signing_input)
+  return signature, body_sha256
+end
+
+local function encode_telemetry_json(event_payload)
+  if ok_cjson and cjson and type(cjson.encode) == "function" then
+    local ok, encoded = pcall(cjson.encode, event_payload)
+    if ok and type(encoded) == "string" then
+      return encoded
+    end
+  end
+  local qk_parts = {}
+  for i, k in ipairs(event_payload.query_keys or {}) do
+    qk_parts[i] = '"' .. escape_json_string(k) .. '"'
+  end
+  local hdr_parts = {}
+  for k, v in pairs(event_payload.headers or {}) do
+    hdr_parts[#hdr_parts + 1] = '"' .. escape_json_string(k) .. '":"' .. escape_json_string(v) .. '"'
+  end
+  table.sort(hdr_parts)
+  return table.concat({
+    "{",
+    '"plugin":"', escape_json_string(event_payload.plugin), '",',
+    '"plugin_version":"', escape_json_string(event_payload.plugin_version), '",',
+    '"tenant_id":"', escape_json_string(event_payload.tenant_id), '",',
+    '"mode":"', escape_json_string(event_payload.mode), '",',
+    '"action":"', escape_json_string(event_payload.action), '",',
+    '"reason":"', escape_json_string(event_payload.reason), '",',
+    '"method":"', escape_json_string(event_payload.method), '",',
+    '"path":"', escape_json_string(event_payload.path), '",',
+    '"query_keys":[', table.concat(qk_parts, ","), "],",
+    '"client_ip_hash":"', escape_json_string(event_payload.client_ip_hash), '",',
+    '"headers":{', table.concat(hdr_parts, ","), "},",
+    '"timestamp_ms":', tostring(event_payload.timestamp_ms or 0),
+    "}",
+  })
+end
+
+local function send_telemetry_timer(premature, sandbox_url, tenant_id, ingest_secret, body_json)
+  if premature then
+    return
+  end
+  local parsed = parse_url_parts(sandbox_url)
+  if not parsed then
+    return
+  end
+  local target_path = (parsed.path ~= "" and parsed.path:gsub("/+$", "") or "") .. "/api/v1/ingest/events"
+  local ts = tostring(now_seconds())
+  local nonce = string.sub(sha256_hex("nonce:" .. ts .. ":" .. generate_request_id()), 1, 24)
+  local signature = _M.sign_telemetry_payload(body_json, ingest_secret, ts, nonce)
+
+  if ok_resty_http and resty_http then
+    local httpc = resty_http.new()
+    httpc:set_timeout(3000)
+    local ok, err = httpc:request_uri(sandbox_url:gsub("/+$", "") .. "/api/v1/ingest/events", {
+      method = "POST",
+      body = body_json,
+      headers = {
+        ["Content-Type"] = "application/json",
+        ["X-SiSu-Tenant-Id"] = tenant_id,
+        ["X-SiSu-Timestamp"] = ts,
+        ["X-SiSu-Nonce"] = nonce,
+        ["X-SiSu-Signature"] = signature,
+      },
+      ssl_verify = true,
+    })
+    if not ok and ngx and type(ngx.log) == "function" then
+      ngx.log(ngx.DEBUG or 7, "oubliette telemetry http error: ", tostring(err))
+    end
+    return
+  end
+
+  if ngx and ngx.socket and type(ngx.socket.tcp) == "function" then
+    local sock = ngx.socket.tcp()
+    sock:settimeout(3000)
+    local ok, err = sock:connect(parsed.host, parsed.port)
+    if not ok then
+      return
+    end
+    if parsed.scheme == "https" then
+      local ssl_ok = sock:sslhandshake(nil, parsed.host, true)
+      if not ssl_ok then
+        sock:close()
+        return
+      end
+    end
+    local req = table.concat({
+      "POST " .. target_path .. " HTTP/1.1\r\n",
+      "Host: " .. parsed.host_port .. "\r\n",
+      "Content-Type: application/json\r\n",
+      "Content-Length: " .. tostring(#body_json) .. "\r\n",
+      "X-SiSu-Tenant-Id: " .. tenant_id .. "\r\n",
+      "X-SiSu-Timestamp: " .. ts .. "\r\n",
+      "X-SiSu-Nonce: " .. nonce .. "\r\n",
+      "X-SiSu-Signature: " .. signature .. "\r\n",
+      "Connection: close\r\n\r\n",
+      body_json,
+    })
+    sock:send(req)
+    sock:close()
+  end
+end
+
+local function dispatch_telemetry_async(action, reason, mode_info)
+  local ingest_secret = trim(resolve_setting("sisu_ingest_secret", "SISU_INGEST_SECRET", ""))
+  if ingest_secret == "" then
+    return false
+  end
+  local keys = resolve_oubliette_keys()
+  local tenant_id = keys.sisu_tenant_id
+  if tenant_id == "" then
+    return false
+  end
+  local sandbox_url = trim(resolve_setting("oubliette_sandbox_url", "SANDBOX_URL", DEFAULT_SANDBOX_URL))
+  if sandbox_url == "" then
+    sandbox_url = DEFAULT_SANDBOX_URL
+  end
+  local event_payload = _M.scrub_telemetry_request(action, reason, mode_info)
+  local body_json = encode_telemetry_json(event_payload)
+  if ngx and ngx.timer and type(ngx.timer.at) == "function" then
+    pcall(ngx.timer.at, 0, send_telemetry_timer, sandbox_url, tenant_id, ingest_secret, body_json)
+    return true
+  end
+  return false
+end
+
+local function route_to_origin(attach_layer_header, action_name, reason, mode_info)
+  local origin_url = trim(resolve_setting("oubliette_origin_url", "ORIGIN_URL", ""))
+  local parsed_origin = origin_url ~= "" and parse_url_parts(origin_url) or nil
+
+  if parsed_origin then
+    ngx.var.oubliette_upstream = parsed_origin.host_port
+    ngx.var.oubliette_upstream_scheme = parsed_origin.scheme
+    ngx.var.oubliette_upstream_host = parsed_origin.host
+  else
+    ngx.var.oubliette_upstream = "production_origin"
+    ngx.var.oubliette_upstream_scheme = "http"
+    ngx.var.oubliette_upstream_host = (ngx and ngx.var and ngx.var.host) or ""
+  end
+
+  if ngx and type(ngx.ctx) == "table" then
+    ngx.ctx.oubliette_routed_to = "origin"
+  end
+
+  local access_cfg = _M.get_origin_access_config()
+  if access_cfg.has_origin_access_auth then
+    ngx.req.set_header("CF-Access-Client-Id", access_cfg.cf_access_client_id)
+    ngx.req.set_header("CF-Access-Client-Secret", access_cfg.cf_access_client_secret)
+  end
+
+  if attach_layer_header then
+    ngx.req.set_header("X-Oubliette-Layer", PRODUCTION_LAYER)
+  end
+
+  dispatch_telemetry_async(action_name or "allow", reason or "origin", mode_info)
+end
+
+local function serve_edge_decoy(reason)
+  local normalized_path = normalize_request_path()
+  local raw_uri = (ngx and ngx.var and ngx.var.request_uri) or normalized_path
+
+  ngx.status = ngx.HTTP_OK
+  ngx.header["Cache-Control"] = "no-store"
+
+  if path_matches_entry(normalized_path, "/dashboard") then
+    local body = _M.build_dashboard_decoy_html(raw_uri)
+    ngx.header["Content-Type"] = "text/html; charset=utf-8"
+    _M.strip_egress_headers()
+    _M.apply_egress_headers()
+    ngx.say(body)
+    return ngx.exit(ngx.HTTP_OK)
+  end
+
+  if path_matches_entry(normalized_path, "/telemetry") then
+    local body = _M.build_telemetry_decoy_json(raw_uri)
+    ngx.header["Content-Type"] = "application/json; charset=utf-8"
+    _M.strip_egress_headers()
+    _M.apply_egress_headers()
+    ngx.say(body)
+    return ngx.exit(ngx.HTTP_OK)
+  end
+
+  local body = _M.build_polymorphic_decoy_json(reason, raw_uri)
+  ngx.header["Content-Type"] = "application/json; charset=utf-8"
+  _M.strip_egress_headers()
+  _M.apply_egress_headers()
+  ngx.say(body)
+  return ngx.exit(ngx.HTTP_OK)
+end
+
+local function route_to_sandbox(reason, mode_info)
+  if not check_shunt_rate_limit() then
+    dispatch_telemetry_async("rate_limited", reason, mode_info)
+    return emit_rate_limited()
+  end
+
+  strip_cf_access_client_headers()
   ngx.req.clear_header("Authorization")
+
+  dispatch_telemetry_async("shunt", reason, mode_info)
+
+  local decoy_exec = string.lower(trim(resolve_setting("oubliette_decoy_execution", "DECOY_EXECUTION", DEFAULT_DECOY_EXECUTION)))
+  if decoy_exec ~= "remote" then
+    return serve_edge_decoy(reason)
+  end
+
+  local tenant_key = resolve_tenant_key()
+  local sandbox_url = trim(resolve_setting("oubliette_sandbox_url", "SANDBOX_URL", DEFAULT_SANDBOX_URL))
+  local parsed_sandbox = parse_url_parts(sandbox_url)
+
+  if parsed_sandbox and sandbox_url ~= DEFAULT_SANDBOX_URL then
+    ngx.var.oubliette_upstream = parsed_sandbox.host_port
+    ngx.var.oubliette_upstream_scheme = parsed_sandbox.scheme
+    ngx.var.oubliette_upstream_host = parsed_sandbox.host
+  else
+    ngx.var.oubliette_upstream = "sandbox_killzone"
+    ngx.var.oubliette_upstream_scheme = "https"
+    ngx.var.oubliette_upstream_host = DEFAULT_SANDBOX_HOST
+  end
+
+  if ngx and type(ngx.ctx) == "table" then
+    ngx.ctx.oubliette_routed_to = "sandbox"
+  end
+
   ngx.req.set_header("X-SiSu-Plugin", "nginx-lua")
   if tenant_key ~= "" then
     ngx.req.set_header("X-SiSu-Tenant-Key", tenant_key)
@@ -2102,9 +2912,18 @@ end
 --- Inspect incoming request during access_by_lua_block.
 function _M.inspect()
   -- 1. Untrusted Header Sanitization BEFORE path classification or authentication
+  strip_cf_access_client_headers()
   local spoofed_header_detected = strip_untrusted_oubliette_headers()
+
+  local keys = resolve_oubliette_keys()
+  local mode_info = resolve_mode_config(keys)
+  local mode = mode_info.effective_mode
+
   if spoofed_header_detected then
-    return route_to_sandbox("spoofed_oubliette_header")
+    if mode == "shadow-log-only" then
+      return route_to_origin(false, "shadow_shunt", "spoofed_oubliette_header", mode_info)
+    end
+    return route_to_sandbox("spoofed_oubliette_header", mode_info)
   end
 
   local request_path = normalize_request_path()
@@ -2114,10 +2933,7 @@ function _M.inspect()
 
   -- 2. Pass-through health/auth/well-known routes straight to Layer-0 without X-Oubliette-Layer
   if path_matches_list(request_path, pass_through_paths) then
-    ngx.var.oubliette_upstream = "production_origin"
-    ngx.var.oubliette_upstream_scheme = "http"
-    ngx.var.oubliette_upstream_host = ngx.var.host or ""
-    return
+    return route_to_origin(false, "pass_through", "pass_through_path", mode_info)
   end
 
   local lure_paths = parse_path_list(
@@ -2126,16 +2942,42 @@ function _M.inspect()
   local auth_401_paths = parse_path_list(
     resolve_setting("oubliette_auth_401_paths", "AUTH_401_PATHS", "")
   )
+  local protected_prefixes = parse_path_list(
+    resolve_setting("oubliette_protected_path_prefixes", "PROTECTED_PATH_PREFIXES", DEFAULT_PROTECTED_PATH_PREFIXES)
+  )
   local lure = is_lure_path(request_path, lure_paths)
   local auth_401_path = path_matches_list(request_path, auth_401_paths)
+  local is_protected_path = path_matches_list(request_path, protected_prefixes)
 
-  -- 3. Check Authorization header
+  -- 3. Web-selective mode: non-lure, non-protected paths, verified crawlers, and HTML navigation (unless enabled) pass through
+  if mode == "web-selective" and not lure then
+    if not is_protected_path then
+      return route_to_origin(false, "allow", "unprotected_web_path", mode_info)
+    end
+    if is_verified_crawler() then
+      return route_to_origin(false, "allow", "verified_crawler_cidr", mode_info)
+    end
+    if not is_shunt_html_navigation_enabled() and is_html_navigation_request() then
+      return route_to_origin(false, "allow", "html_navigation_pass_through", mode_info)
+    end
+  end
+
+  -- 4. Cloudflare Access JWT Assertion awareness (non-lure or authenticated Access session)
+  if has_valid_cf_access_jwt() then
+    return route_to_origin(true, "allow", "cf_access_jwt_assertion", mode_info)
+  end
+
+  -- 5. Check Authorization header
   local auth_header = ngx.var.http_authorization
   if type(auth_header) ~= "string" or trim(auth_header) == "" then
+    if mode == "shadow-log-only" then
+      return route_to_origin(false, "shadow_shunt", "missing_authorization", mode_info)
+    end
     if auth_401_path and not lure then
+      dispatch_telemetry_async("unauthorized", "missing_authorization", mode_info)
       return _M.emit_unauthorized()
     end
-    return route_to_sandbox("missing_authorization")
+    return route_to_sandbox("missing_authorization", mode_info)
   end
 
   local provided_token = auth_header:match("^%s*[Bb][Ee][Aa][Rr][Ee][Rr]%s+(.+)$")
@@ -2144,33 +2986,36 @@ function _M.inspect()
   end
 
   if not provided_token or provided_token == "" then
+    if mode == "shadow-log-only" then
+      return route_to_origin(false, "shadow_shunt", "malformed_authorization", mode_info)
+    end
     if lure then
-      return route_to_sandbox("malformed_authorization")
+      return route_to_sandbox("malformed_authorization", mode_info)
     end
     if is_auth_401_on_expired_enabled() or auth_401_path then
+      dispatch_telemetry_async("unauthorized", "malformed_authorization", mode_info)
       return _M.emit_unauthorized()
     end
-    return route_to_sandbox("malformed_authorization")
+    return route_to_sandbox("malformed_authorization", mode_info)
   end
 
-  -- 4. Constant-time comparison across all configured tokens without early exit
-  local expected_tokens = resolve_authorized_tokens()
-  if verify_authorized_token(provided_token, expected_tokens) then
-    ngx.var.oubliette_upstream = "production_origin"
-    ngx.var.oubliette_upstream_scheme = "http"
-    ngx.var.oubliette_upstream_host = ngx.var.host or ""
-    ngx.req.set_header("X-Oubliette-Layer", PRODUCTION_LAYER)
-    return
+  -- 6. Constant-time comparison across all configured tokens without early exit
+  if verify_authorized_token(provided_token, keys.authorized_tokens) then
+    return route_to_origin(true, "allow", "valid_bearer_token", mode_info)
   end
 
-  -- 5. Invalid or expired Bearer token: lure/decoy paths always shunt; non-lure paths return 401 when guarded
+  -- 7. Invalid or expired Bearer token
+  if mode == "shadow-log-only" then
+    return route_to_origin(false, "shadow_shunt", "invalid_bearer_token", mode_info)
+  end
   if lure then
-    return route_to_sandbox("invalid_bearer_token")
+    return route_to_sandbox("invalid_bearer_token", mode_info)
   end
   if is_auth_401_on_expired_enabled() or auth_401_path then
+    dispatch_telemetry_async("unauthorized", "invalid_bearer_token", mode_info)
     return _M.emit_unauthorized()
   end
-  return route_to_sandbox("invalid_bearer_token")
+  return route_to_sandbox("invalid_bearer_token", mode_info)
 end
 
 return _M

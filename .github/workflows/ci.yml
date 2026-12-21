@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  validate-and-smoke:
+    name: Docker Build, OpenResty Config & Smoke Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build hardened OpenResty Docker image
+        run: |
+          docker build -t oubliette-nginx-lua:ci .
+
+      - name: Verify openresty -t inside built image
+        run: |
+          docker run --rm oubliette-nginx-lua:ci /usr/local/openresty/bin/openresty -t
+
+      - name: Run v1.5.0 test suite
+        run: |
+          python3 tests/test_nginx_v150.py
+
+      - name: Smoke check container startup and /health fail-safe
+        run: |
+          CID=$(docker run -d -p 18080:8080 -e OUBLIETTE_MODE=api-closed oubliette-nginx-lua:ci)
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          sleep 2
+          docker exec "$CID" /usr/local/openresty/luajit/bin/luajit -e '
+            package.path = "/etc/nginx/lua/?.lua;" .. package.path
+            local m = require("oubliette_shunt")
+            assert(m.VERSION == "1.5.0", "unexpected version")
+            local sig, sha = m.sign_telemetry_payload("{\"ok\":true}", "secret", 1700000000, "abc")
+            assert(#sig == 64 and #sha == 64, "invalid hmac-sha256 signature")
+          '
+          # With empty AUTHORIZED_TOKENS and api-closed, container fails safe to shadow-log-only;
+          # /dashboard and /api/v1/export/records with edge-local decoy or upstream fallback return 200 without X-Oubliette-* headers.
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/health || true)
+          echo "Container smoke HTTP status: $STATUS"

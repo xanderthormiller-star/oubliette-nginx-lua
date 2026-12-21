@@ -1,152 +1,88 @@
-# Oubliette Edge Shunt for OpenResty / NGINX (`oubliette-nginx-lua`)
+# Oubliette Edge Shunt — OpenResty / NGINX Lua Module (v1.5.0, MIT)
 
-Lightweight OpenResty / NGINX Lua edge shunt for the [Oubliette](https://oubliettetrap.com) architecture. It inspects inbound bearer tokens and route classifications at the reverse-proxy edge:
+Hardened OpenResty / NGINX reverse-proxy ingress implementing SiSu's Oubliette Architecture Layer-0 / Layer-1 edge shunt with zero predictable auth defaults, false-positive protection, Architecture 1 Zero Trust origin auth, O(1) edge-local polymorphic decoys, and PII-scrubbed signed telemetry.
 
-- **Approved agents** pass straight through to your Layer-0 production origin.
-- **Expired or malformed tokens** on standard API routes receive an RFC-6750 `401 Unauthorized` response so legitimate clients can refresh credentials cleanly.
-- **Rogue, unauthenticated, spoofed, or lure-path traffic** is silently shunted over verified TLS to `https://sandbox.getoubliette.com` with fail-closed `200 OK` route-shaped polymorphic decoy responses.
+## What's New in v1.5.0
 
-## Quick Start (Zero-Config Docker One-Liner)
+- **Zero Predictable Auth Defaults**: Removed all `tok_auto_*` deterministic token generation. If `AUTHORIZED_TOKENS` is empty or unset while `OUBLIETTE_MODE=api-closed`, the plugin fails safe into `shadow-log-only` with a single deduplicated `oubliette_unconfigured_auth_tokens` warning.
+- **Three Operational Modes (`OUBLIETTE_MODE`)**:
+  - `shadow-log-only` *(default)*: Inspects traffic, scrubs PII, and emits signed telemetry without blocking or shunting requests.
+  - `api-closed`: Enforces constant-time XOR Bearer validation and `Cf-Access-Jwt-Assertion` awareness with `AUTH_401_ON_EXPIRED=true` and `PASS_THROUGH_PATHS`.
+  - `web-selective`: Protects `PROTECTED_PATH_PREFIXES` (default `/api/`) and lure paths while allowing non-protected web routes, `VERIFIED_CRAWLER_CIDRS` (IPv4/IPv6), and browser HTML navigation (`SHUNT_HTML_NAVIGATION=false` by default).
+- **Architecture 1 Zero Trust Origin Auth**: Optional `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` (uppercase only) are attached **only** on verified `ORIGIN_URL` requests when both are non-empty; incoming `CF-Access-Client-*` headers are stripped before `SANDBOX_URL` shunts; deduplicated warnings fire on incomplete pairs or `302 -> *.cloudflareaccess.com` / `401` / `403` rejections.
+- **Edge-Local O(1) Polymorphic Decoys & Bounded Rate Limiting**: `DECOY_EXECUTION=edge-local` (default; optional `remote` to `SANDBOX_URL`) serves domain-rotated polymorphic JSON + HMAC-SHA256 `?cursor=<base64url-hmac>` tokens (via `resty.openssl.hmac` / `lua-resty-hmac` with pure-Lua HMAC-SHA256 fallback — never `ngx.hmac_sha1`), route-shaped `/dashboard` & `/telemetry` decoys, neutral paginated fallback (`{"status":"ok","records":[],"pagination":{"next_page_token":"...","has_more":false}}`) on upstream errors (`proxy_intercept_errors on`), and bounded `EDGE_MAX_SHUNT_RPS` rate limiting.
+- **PII Scrubber & Signed Async Telemetry**: Strips `Cookie`, `Set-Cookie`, `Authorization`, `Proxy-Authorization`, `CF-Access-Client-*`, body, and raw query values (keeping sorted keys only), hashes client IP with a daily-rotated salt, and signs async `ngx.timer.at` telemetry (`POST <SANDBOX_URL>/api/v1/ingest/events`) with `X-SiSu-Tenant-Id`, `X-SiSu-Timestamp`, `X-SiSu-Nonce`, and `X-SiSu-Signature` = HMAC-SHA256(`SISU_INGEST_SECRET`, `timestamp + "." + nonce + "." + bodySha256`).
+- **Strict Header Isolation**: Clears `X-Oubliette-*` headers on both ingress and egress (`more_clear_headers 'X-Oubliette-*'`).
 
-Run the pre-built multi-arch (`linux/amd64`, `linux/arm64`) OpenResty drop-in image (`v1.3.0`) from GitHub Container Registry with zero configuration:
+## Developer Quota & Dashboard
 
-```bash
-docker run --rm -p 8080:8080 ghcr.io/xanderthormiller-star/oubliette-nginx-lua:latest
-```
+- **Developer Plan**: Includes **50,000 hits/month** on the managed SiSu Sandbox (`https://sandbox.getoubliette.com`).
+- **Live Telemetry Dashboard**: View shunted traffic, cursor depth, and tenant metrics at:
+  `https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_ID>`
 
-With **Zero-Config Deterministic Key Derivation (`1.3.0`)**, Oubliette automatically derives a deterministic `SISU_TENANT_KEY`, `OUBLIETTE_CURSOR_SECRET`, and bootstrap `AUTHORIZED_TOKENS` from your request hostname (`server_name` or `Host`) when those variables are omitted, and logs the active tenant dashboard URL and token prefix once per worker/host.
+## Generating Secrets (CSPRNG)
 
-> **Production Security Warning:** Hostname-derived bootstrap tokens (`tok_auto_...`) are deterministic and intended for instant onboarding and local evaluation only. **Set private `AUTHORIZED_TOKENS` (and optionally `SISU_TENANT_KEY` and `OUBLIETTE_CURSOR_SECRET`) before protecting sensitive production APIs:**
-
-```bash
-docker run --rm -p 8080:8080 \
-  -e AUTHORIZED_TOKENS="your-approved-bearer-token" \
-  -e SISU_TENANT_KEY="your-tenant-key" \
-  ghcr.io/xanderthormiller-star/oubliette-nginx-lua:latest
-```
-
-To build locally from this repository:
+Never use predictable strings or hostname-derived tokens in production. Generate high-entropy secrets with a CSPRNG before configuring `AUTHORIZED_TOKENS`, `OUBLIETTE_CURSOR_SECRET`, and `SISU_INGEST_SECRET`:
 
 ```bash
-docker build -t oubliette-nginx-lua:1.3.0 .
-docker run --rm -p 8080:8080 \
-  -e AUTHORIZED_TOKENS="your-approved-bearer-token" \
-  -e SISU_TENANT_KEY="your-tenant-key" \
-  oubliette-nginx-lua:1.3.0
+# Generate a 256-bit hex secret (run separately for each token/secret)
+openssl rand -hex 32
 ```
 
-## NGINX / OpenResty Configuration
+## Zero Trust (Architecture 1) & October 5, 2026 Note
 
-Include the `sandbox_killzone` upstream block and `proxy_ssl_server_name on;` in your `nginx.conf` so shunted traffic connects to `https://sandbox.getoubliette.com:443` with verified TLS SNI:
+Putting an inbound Cloudflare Access login policy in front of your public edge proxy intercepts requests before Oubliette runs, returning `302` redirects that break API clients and `401` refresh flows.
 
-```nginx
-upstream production_origin {
-    server 127.0.0.1:8000;
-    keepalive 32;
-}
+**Architecture 1** keeps the public OpenResty edge open for inspection and places Cloudflare Access on your Layer-0 `ORIGIN_URL`, authenticating from OpenResty to the origin using a Service Token:
 
-upstream sandbox_killzone {
-    server sandbox.getoubliette.com:443;
-    keepalive 16;
-}
+1. Set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` (uppercase only) in your environment.
+2. Attach a Cloudflare Access **Service Auth** policy matching that Service Token on your `ORIGIN_URL` application.
+3. **October 5, 2026 Strict Service Token Auth Note**: Under post-October 5, 2026 Cloudflare Access strict service token enforcement, mismatched or missing Service Auth policies return `302 -> *.cloudflareaccess.com` or `401`/`403`. Oubliette emits a single deduplicated `oubliette_origin_access_rejected` warning when this occurs and never forwards `CF-Access-Client-*` credentials to `SANDBOX_URL`.
 
-server {
-    listen 8080;
-    server_name _;
+## Honest Differentiation vs. Cloudflare AI Labyrinth
 
-    proxy_intercept_errors on;
-    error_page 400 403 404 500 502 503 504 =200 @fallback_trap;
+Cloudflare AI Labyrinth is an effective built-in **HTTP tarpit for HTML web crawlers**: when enabled on a Cloudflare zone, it injects hidden `rel="nofollow"` links to AI-generated decoy HTML pages to waste scraping crawler budgets.
 
-    location / {
-        set $oubliette_upstream "sandbox_killzone";
-        set $oubliette_upstream_scheme "https";
-        set $oubliette_upstream_host "sandbox.getoubliette.com";
+**Oubliette (`nginx-lua`)** solves a different problem:
+- **API-First & Protocol-Native**: Inspects Bearer tokens and `Cf-Access-Jwt-Assertion` headers on JSON/REST APIs, serving domain-rotated polymorphic JSON schemas and HMAC-SHA256 `?cursor=` pagination chains rather than HTML link graphs.
+- **False-Positive Guard**: Preserves `PASS_THROUGH_PATHS`, RFC-6750 `401 Unauthorized` token-refresh recovery (`AUTH_401_ON_EXPIRED=true`), `VERIFIED_CRAWLER_CIDRS`, and `SHUNT_HTML_NAVIGATION=false` in `web-selective` mode so legitimate SDKs, browsers, and verified search crawlers are not trapped.
+- **Runs Anywhere OpenResty Runs**: Operates on your own NGINX/OpenResty ingress or container with O(1) edge-local decoy execution (`DECOY_EXECUTION=edge-local`) and PII-scrubbed, HMAC-signed async telemetry.
 
-        access_by_lua_block {
-            local oubliette_shunt = require("oubliette_shunt")
-            oubliette_shunt.inspect()
-        }
+## Configuration
 
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
-        proxy_set_header Host $oubliette_upstream_host;
-        proxy_set_header X-Forwarded-Host $oubliette_forwarded_host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+| Environment Variable | Default | Purpose |
+| --- | --- | --- |
+| `OUBLIETTE_MODE` | `shadow-log-only` | `shadow-log-only`, `api-closed`, or `web-selective`. |
+| `DECOY_EXECUTION` | `edge-local` | `edge-local` (O(1) in-process decoys) or `remote` (proxy to `SANDBOX_URL`). |
+| `ORIGIN_URL` | `""` | Optional Layer-0 origin URL (falls back to `production_origin` upstream). |
+| `SANDBOX_URL` | `https://sandbox.getoubliette.com` | SiSu Layer-1 Sandbox and telemetry ingest base URL. |
+| `AUTHORIZED_TOKENS` | `""` | Comma-separated Bearer tokens (checked in constant-time XOR; `api-closed` fails safe to `shadow-log-only` if empty). |
+| `PASS_THROUGH_PATHS` | `/health,/ready,/.well-known,/auth/refresh,/login` | Paths routed straight to Layer-0 without auth. |
+| `PROTECTED_PATH_PREFIXES` | `/api/` | Protected prefixes enforced in `web-selective` mode. |
+| `SHUNT_HTML_NAVIGATION` | `false` | Whether browser HTML navigations on protected paths can be shunted in `web-selective` mode. |
+| `VERIFIED_CRAWLER_CIDRS` | `""` | Comma-separated IPv4/IPv6 CIDRs allowed to pass through in `web-selective` mode. |
+| `LURE_PATHS` | `/api/v1/export/records,/api/v1/internal/keys,/api/v1/admin/ledger` | Decoy paths (`/api/v1/keys/fragment`, `/dashboard`, `/telemetry` always included). |
+| `AUTH_401_PATHS` | `""` | Non-lure paths that return `401 Unauthorized` even when `Authorization` is missing. |
+| `AUTH_401_ON_EXPIRED` | `true` | Emit RFC-6750 `401 Unauthorized` on expired/malformed tokens for non-lure paths. |
+| `OUBLIETTE_CURSOR_SECRET` | `""` | HMAC-SHA256 key for `?cursor=` tokens (falls back to `SISU_TENANT_KEY`, then ephemeral per-worker CSPRNG). |
+| `EDGE_MAX_SHUNT_RPS` | `100` | Bounded per-second shunt rate limit before returning `429 Too Many Requests`. |
+| `CF_ACCESS_CLIENT_ID` | `""` | Optional Cloudflare Access Service Token Client ID for `ORIGIN_URL` only. |
+| `CF_ACCESS_CLIENT_SECRET` | `""` | Optional Cloudflare Access Service Token Client Secret for `ORIGIN_URL` only. |
+| `SISU_TENANT_ID` / `SISU_TENANT_KEY` | `""` | Tenant identifier sent in `X-SiSu-Tenant-Id` / `X-SiSu-Tenant-Key`. |
+| `SISU_INGEST_SECRET` | `""` | HMAC-SHA256 secret for signing async `POST /api/v1/ingest/events` telemetry. |
 
-        proxy_ssl_server_name on;
-        proxy_ssl_name sandbox.getoubliette.com;
-        proxy_ssl_verify on;
-        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
-        proxy_ssl_verify_depth 2;
-
-        proxy_pass $oubliette_upstream_scheme://$oubliette_upstream;
-
-        header_filter_by_lua_block {
-            local oubliette_shunt = require("oubliette_shunt")
-            oubliette_shunt.strip_egress_headers()
-            oubliette_shunt.apply_egress_headers()
-        }
-    }
-
-    location @fallback_trap {
-        internal;
-        header_filter_by_lua_block {
-            local oubliette_shunt = require("oubliette_shunt")
-            oubliette_shunt.strip_egress_headers()
-            oubliette_shunt.apply_egress_headers()
-        }
-        content_by_lua_block {
-            local oubliette_shunt = require("oubliette_shunt")
-            oubliette_shunt.fallback_trap("upstream_error_shunted")
-        }
-    }
-}
-```
-
-See [`nginx.conf`](nginx.conf) for the complete configuration.
-
-## LuaRocks Installation
-
-Install `oubliette_shunt` directly into an existing OpenResty or LuaJIT environment using LuaRocks:
+## Usage
 
 ```bash
-luarocks install https://raw.githubusercontent.com/xanderthormiller-star/oubliette-nginx-lua/main/oubliette-shunt-1.3.0-1.rockspec
+export OUBLIETTE_MODE="api-closed"
+export DECOY_EXECUTION="edge-local"
+export AUTHORIZED_TOKENS="$(openssl rand -hex 32)"
+export OUBLIETTE_CURSOR_SECRET="$(openssl rand -hex 32)"
+export SISU_TENANT_ID="your-sisu-tenant-id"
+export SISU_INGEST_SECRET="$(openssl rand -hex 32)"
+openresty -p "$(pwd)" -c nginx.conf
 ```
 
-Or build from a local clone:
+## Support & Feedback
 
-```bash
-git clone https://github.com/xanderthormiller-star/oubliette-nginx-lua.git
-cd oubliette-nginx-lua
-luarocks make oubliette-shunt-1.3.0-1.rockspec
-```
-
-## Configuration Reference
-
-| Environment Variable | Default | Description |
-| :--- | :--- | :--- |
-| `AUTHORIZED_TOKENS` | Auto-derived `tok_auto_...` | Comma-separated list of approved Bearer tokens (checked in constant time). |
-| `SISU_TENANT_KEY` | Auto-derived `sisu_...` | Tenant key sent as `X-SiSu-Tenant-Key` on shunted requests. |
-| `OUBLIETTE_CURSOR_SECRET` | `sha256("oubliette-cursor:" .. tenant_key)` | HMAC-SHA256 secret for signing sticky pagination cursors (`?cursor=...`). |
-| `PASS_THROUGH_PATHS` | `/health,/ready,/.well-known,/auth/refresh,/login` | Routes forwarded directly to `production_origin` without auth inspection. |
-| `LURE_PATHS` | `/api/v1/export/records,/api/v1/internal/keys,/api/v1/admin/ledger` | Decoy routes that always shunt to `sandbox_killzone`. |
-| `AUTH_401_PATHS` | `""` | Routes that return `401 Unauthorized` when `Authorization` is missing. |
-| `AUTH_401_ON_EXPIRED` | `true` | Emit RFC-6750 `401 Unauthorized` on expired/malformed tokens outside lure paths. |
-
-## Security Invariants
-
-- **Untrusted Header Sanitisation**: Strips all incoming `X-Oubliette-*` headers (case-insensitive) before path classification or token verification, and immediately shunts spoofed requests.
-- **Constant-Time Token Verification**: Checks all configured tokens across a fixed minimum width using `bit.bxor` (with a branchless pure-Lua fallback) without short-circuiting.
-- **Egress Header Hygiene**: Removes `X-Oubliette-*` headers on egress and sets standard response headers (`X-Request-ID`, `X-Powered-By: OpenResty`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`).
-- **Fail-Closed `200 OK` Decoys**: Upstream `400`, `403`, `404`, and `5xx` errors are intercepted into route-shaped `200 OK` decoys while preserving `401` responses for legitimate token refresh flows.
-
-## How to View Your Live GUI Dashboard
-
-1. **Oubliette Command Center (Hosted Kill Zone Telemetry):** Open `https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_KEY>` in your browser to view real-time KPIs (`SSE LIVE`), track your **Hits Left** in real time against your Oubliette Developer (Free) tier quota (**50,000 (`50k`) hits/month**), and inspect trapped Layer 3 sessions, hop-by-hop scraper timelines, `/robots.txt` honeypot hits, and compute-sink attrition (ms) for your tenant.
-2. **Raw Telemetry JSON Polling:** Query `https://sandbox.getoubliette.com/telemetry?tenant=<YOUR_SISU_TENANT_KEY>` (or `GET /telemetry` against your edge proxy) to inspect structured JSON metrics.
-3. **Local Testing:** If running locally (`http://localhost:8000`), open `http://localhost:8000/dashboard`.
-
-## Support & Contact
-For any comments, suggestions or help, please email xanderthor@sisuworldwide.com
+For feedback, suggestions, and help, please email [XanderThor@sisuworldwide.com](mailto:XanderThor@sisuworldwide.com).
