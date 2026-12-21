@@ -22,7 +22,7 @@
 --]]
 
 local _M = {
-  VERSION = "1.6.0",
+  VERSION = "1.7.0",
 }
 
 local ok_bit, bit = pcall(require, "bit")
@@ -127,27 +127,44 @@ local ROBOTS_TXT_BODY = table.concat({
   "Disallow: /api/v1/admin/ledger",
 }, "\n")
 
-local LURE_HTML_BODY = table.concat({
-  "<!DOCTYPE html>",
-  '<html lang="en-GB">',
-  "<head>",
-  '  <meta charset="utf-8">',
-  '  <meta name="viewport" content="width=device-width, initial-scale=1">',
-  "  <title>Northstar Data Exchange — Partner Records Directory</title>",
-  "</head>",
-  "<body>",
-  "  <main>",
-  "    <h1>Northstar Data Exchange — Partner Records Directory</h1>",
-  "    <p>Authorised integration endpoints for partner catalogue synchronisation and scheduled ledger extracts.</p>",
-  "    <ul>",
-  '      <li><a href="/api/v1/records">Partner Records Feed (/api/v1/records)</a></li>',
-  '      <li><a href="/api/v1/export/records">Bulk Records Export (/api/v1/export/records)</a></li>',
-  "    </ul>",
-  "    <p>Use your partner credentials when retrieving programme datasets or archive manifests.</p>",
-  "  </main>",
-  "</body>",
-  "</html>",
-}, "\n")
+local DEFAULT_DECOY_API_VERSION = "2026-04-01"
+local DEFAULT_TELEMETRY_DECOY_STYLE = "status-summary"
+local VALID_TELEMETRY_DECOY_STYLES = {
+  ["status-summary"] = true,
+  ["auth-shell"] = true,
+  ["metrics-stub"] = true,
+}
+
+local function build_lure_html(brand_name)
+  local brand = (tostring(brand_name or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+  if brand == "" then
+    brand = "API Workspace"
+  end
+  local safe_brand = brand:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;")
+  return table.concat({
+    "<!DOCTYPE html>",
+    '<html lang="en-GB">',
+    "<head>",
+    '  <meta charset="utf-8">',
+    '  <meta name="viewport" content="width=device-width, initial-scale=1">',
+    "  <title>" .. safe_brand .. " — Partner Records Directory</title>",
+    "</head>",
+    "<body>",
+    "  <main>",
+    "    <h1>" .. safe_brand .. " — Partner Records Directory</h1>",
+    "    <p>Authorised integration endpoints for partner catalogue synchronisation and scheduled ledger extracts.</p>",
+    "    <ul>",
+    '      <li><a href="/api/v1/records">Partner Records Feed (/api/v1/records)</a></li>',
+    '      <li><a href="/api/v1/export/records">Bulk Records Export (/api/v1/export/records)</a></li>',
+    "    </ul>",
+    "    <p>Use your partner credentials when retrieving programme datasets or archive manifests.</p>",
+    "  </main>",
+    "</body>",
+    "</html>",
+  }, "\n")
+end
+
+local LURE_HTML_BODY = build_lure_html("API Workspace")
 
 _M.DEFAULT_SANDBOX_URL = DEFAULT_SANDBOX_URL
 _M.DEFAULT_SANDBOX_HOST = DEFAULT_SANDBOX_HOST
@@ -1232,6 +1249,74 @@ function _M.decode_sticky_cursor(token, secret)
   }
 end
 
+local BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+local function format_base62_id(prefix, digest, length)
+  local len = length or 10
+  local chars = {}
+  local dlen = #digest
+  for i = 1, len do
+    local b = string.byte(digest, ((i - 1) % dlen) + 1) or (i * 17)
+    local b2 = string.byte(digest, ((i + 3) % dlen) + 1) or (i * 31)
+    local idx = ((b * 7 + b2) % 62) + 1
+    chars[i] = BASE62_ALPHABET:sub(idx, idx)
+  end
+  return tostring(prefix or "rec_") .. table.concat(chars)
+end
+
+--- Encode a compact base64url HMAC-signed cursor: {"p":<page>,"t":<epoch>,"s":"<8-byte-hmac-tag>"}.
+function _M.encode_compact_cursor(page, epoch, secret, route_key)
+  local p = math.max(1, math.floor(tonumber(page) or 1))
+  local t = math.max(1, math.floor(tonumber(epoch) or now_seconds()))
+  local rkey = tostring(route_key or "/")
+  local key = (type(secret) == "string" and trim(secret) ~= "") and trim(secret) or resolve_cursor_secret()
+  local sig_hex = compute_hmac_sha256_hex(key, string.format("c3|%d|%d|%s", p, t, rkey))
+  local tag = sig_hex:sub(1, 16)
+  local json_payload = string.format('{"p":%d,"t":%d,"s":"%s"}', p, t, tag)
+  return base64url_encode(json_payload)
+end
+
+--- Decode and verify a compact base64url cursor in constant time.
+function _M.decode_compact_cursor(token, secret, route_key)
+  if type(token) ~= "string" or #token < 16 then
+    return nil
+  end
+  local raw = base64url_decode(token)
+  if type(raw) ~= "string" or raw == "" then
+    return nil
+  end
+  local p_str, t_str, tag = raw:match('^%{"p":([0-9]+),"t":([0-9]+),"s":"([0-9a-f]+)"%}$')
+  if not p_str or not t_str or not tag or #tag ~= 16 then
+    if ok_cjson and cjson and type(cjson.decode) == "function" then
+      local ok, obj = pcall(cjson.decode, raw)
+      if ok and type(obj) == "table" and tonumber(obj.p) and tonumber(obj.t) and type(obj.s) == "string" then
+        p_str = tostring(math.floor(tonumber(obj.p)))
+        t_str = tostring(math.floor(tonumber(obj.t)))
+        tag = obj.s
+      end
+    end
+  end
+  if not p_str or not t_str or type(tag) ~= "string" or #tag ~= 16 then
+    return nil
+  end
+  local p = tonumber(p_str)
+  local t = tonumber(t_str)
+  if not p or p < 1 or not t or t < 1 then
+    return nil
+  end
+  local rkey = tostring(route_key or "/")
+  local key = (type(secret) == "string" and trim(secret) ~= "") and trim(secret) or resolve_cursor_secret()
+  local expected_tag = compute_hmac_sha256_hex(key, string.format("c3|%d|%d|%s", p, t, rkey)):sub(1, 16)
+  if not _M.constant_time_equals(tag, expected_tag) then
+    return nil
+  end
+  return {
+    page = p,
+    epoch = t,
+    tag = tag,
+  }
+end
+
 --- Build a realistic continuation URL using ?cursor=<base64url-hmac>.
 function _M.build_continuation_url(request_path, cursor, next_id)
   local raw = tostring(request_path or "/")
@@ -1282,6 +1367,87 @@ local function extract_effective_host()
   end
   return ""
 end
+
+local function resolve_decoy_brand_name(raw_host)
+  local explicit = trim(resolve_setting("oubliette_decoy_brand_name", "DECOY_BRAND_NAME", ""))
+  if explicit ~= "" then
+    return explicit
+  end
+  local host_str = (type(raw_host) == "string" and trim(raw_host) ~= "") and raw_host or extract_effective_host()
+  local normalized = string.lower(trim((host_str or ""):match("^([^,]+)") or host_str or ""))
+  local hostname = trim(normalized:match("^([^:]+)") or normalized)
+  if hostname == "" or hostname == "_" or hostname == "localhost"
+     or hostname:match("^%d+%.%d+%.%d+%.%d+$") or hostname:find(":", 1, true) then
+    return "API Workspace"
+  end
+  local parts = {}
+  for seg in hostname:gmatch("[^%.]+") do
+    parts[#parts + 1] = seg
+  end
+  local label = parts[1] or ""
+  if #parts >= 2 then
+    local idx = #parts - 1
+    if (parts[idx] == "co" or parts[idx] == "com" or parts[idx] == "org" or parts[idx] == "net") and #parts >= 3 then
+      idx = #parts - 2
+    end
+    label = parts[idx] or label
+  end
+  label = label:gsub("[^a-z0-9%-_]", "")
+  if label == "" or label == "oubliette" then
+    return "API Workspace"
+  end
+  local words = {}
+  for w in label:gmatch("[^%-_]+") do
+    words[#words + 1] = string.upper(w:sub(1, 1)) .. w:sub(2)
+  end
+  if #words == 0 then
+    return "API Workspace"
+  end
+  return table.concat(words, " ") .. " Workspace"
+end
+
+local function slugify_service_name(brand_name)
+  local s = string.lower(tostring(brand_name or "API Workspace"))
+  s = s:gsub("%s+workspace$", "")
+  s = s:gsub("[^a-z0-9]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
+  if s == "" or s == "oubliette" then
+    return "edge-api-gateway"
+  end
+  return s .. "-api-gateway"
+end
+
+local function resolve_telemetry_decoy_style()
+  local raw = string.lower(trim(resolve_setting(
+    "oubliette_telemetry_decoy_style",
+    "TELEMETRY_DECOY_STYLE",
+    DEFAULT_TELEMETRY_DECOY_STYLE
+  )))
+  if VALID_TELEMETRY_DECOY_STYLES[raw] then
+    return raw
+  end
+  return DEFAULT_TELEMETRY_DECOY_STYLE
+end
+
+local function resolve_decoy_api_version()
+  local raw = trim(resolve_setting("oubliette_decoy_api_version", "DECOY_API_VERSION", DEFAULT_DECOY_API_VERSION))
+  if raw == "" then
+    return DEFAULT_DECOY_API_VERSION
+  end
+  return raw
+end
+
+local function resolve_decoy_latency_jitter_ms()
+  local raw = trim(resolve_setting("oubliette_decoy_latency_jitter_ms", "DECOY_LATENCY_JITTER_MS", "0"))
+  local n = tonumber(raw)
+  if not n or n <= 0 then
+    return 0
+  end
+  return math.min(5000, math.floor(n))
+end
+
+_M.resolve_decoy_brand_name = resolve_decoy_brand_name
+_M.resolve_telemetry_decoy_style = resolve_telemetry_decoy_style
+_M.resolve_decoy_api_version = resolve_decoy_api_version
 
 --- Deterministically align default region metadata with the incoming Host/edge endpoint.
 function _M.resolve_host_region(raw_host)
@@ -1532,8 +1698,12 @@ local function build_canary_provenance(session_id, page, clean_path, preferred_s
     local mac_hex = compute_hmac_sha256_hex(key, "trace_code:" .. tag4)
     return "trace_code", "TC-" .. string.upper(tag4) .. "-" .. string.upper(mac_hex:sub(1, 6))
   end
+  local field_name = "reference_id"
+  if preferred_style == "external_ref" or preferred_style == "acct_ref" or preferred_style == "reference_id" then
+    field_name = preferred_style
+  end
   local mac_hex = compute_hmac_sha256_hex(key, "acct_ref:" .. tag4)
-  return "acct_ref", "ref_" .. tag4 .. mac_hex:sub(1, 6)
+  return field_name, "ref_" .. tag4 .. mac_hex:sub(1, 6)
 end
 
 function _M.verify_canary_provenance(value, secret_override)
@@ -1565,11 +1735,83 @@ _M.is_canary_enabled = is_canary_enabled
 _M.resolve_canary_secret = resolve_canary_secret
 _M.build_canary_provenance = build_canary_provenance
 
---- Build polymorphic strict RFC-8259 business-domain decoy JSON across 3 sticky schemas:
----   0: records[] + pagination.next_page_token
----   1: items[] + shard_cursor
----   2: snapshots[] + continuation_token
---- Or schema profiles: generic-api (default), catalog, ledger, metrics-series.
+local COUNTERPARTIES = {
+  "Meridian Logistics Ltd",
+  "Kestrel Cloud Services",
+  "Halcyon Freight Group",
+  "Boreal Telemetry Systems",
+  "Vanguard Settlement Corp",
+  "Cairn Data Infrastructure",
+  "Solstice Networks",
+  "Alder Financial Clearing",
+  "Linden Supply Chain",
+  "Corvus Maritime Holdings",
+}
+local RECORD_STATUSES = { "settled", "posted", "active", "pending_review", "reconciled", "archived" }
+local CATALOG_STATUSES = { "in_stock", "backordered", "active", "scheduled" }
+
+local function resolve_deterministic_page_state(incoming_cursor, clean_path, optional_seed, secret)
+  local tenant_id = resolve_tenant_id()
+  if tenant_id == "" then
+    tenant_id = "default"
+  end
+  local daily_bucket = math.floor(now_seconds() / 86400)
+  local route_key = tostring(clean_path or "/")
+  local page = 1
+  local anchor_epoch = nil
+
+  if type(incoming_cursor) == "string" and incoming_cursor ~= "" then
+    local decoded_compact = _M.decode_compact_cursor(incoming_cursor, secret, route_key)
+    if decoded_compact then
+      page = decoded_compact.page
+      anchor_epoch = decoded_compact.epoch
+    else
+      local decoded_sticky = _M.decode_sticky_cursor(incoming_cursor, secret)
+      if decoded_sticky then
+        page = decoded_sticky.page
+        anchor_epoch = math.floor(decoded_sticky.ts_ms / 1000)
+      end
+    end
+  end
+
+  local seed_str = table.concat({
+    tenant_id,
+    route_key,
+    tostring(daily_bucket),
+    tostring(optional_seed or ""),
+  }, "|")
+  local session_digest = compute_keyed_digest(secret, "session|" .. seed_str)
+  local session_hex = extend_hex(secret, session_digest, "sid", 24)
+  local session_id = "s" .. session_hex:sub(1, 12)
+
+  if not anchor_epoch then
+    local b0 = string.byte(session_digest, 1) or 11
+    local b1 = string.byte(session_digest, 2) or 29
+    anchor_epoch = ((daily_bucket - 1) * 86400) + 43200 + ((b0 * 256 + b1) % 43200)
+  end
+
+  local region = _M.resolve_host_region()
+  if ngx and type(ngx.ctx) == "table" then
+    ngx.ctx.oubliette_page = page
+    ngx.ctx.oubliette_anchor_epoch = anchor_epoch
+    ngx.ctx.oubliette_session_id = session_id
+    ngx.ctx.oubliette_cursor_token = incoming_cursor or ""
+  end
+
+  return {
+    tenant_id = tenant_id,
+    daily_bucket = daily_bucket,
+    session_id = session_id,
+    session_digest = session_digest,
+    page = page,
+    anchor_epoch = anchor_epoch,
+    ts_ms = anchor_epoch * 1000,
+    region = region,
+  }
+end
+
+--- Build route-specific, deterministic RFC-8259 decoy JSON for /api/v1/records,
+--- /api/v1/export/records, and other API routes tailored to DECOY_SCHEMA_PROFILE.
 function _M.build_polymorphic_decoy_json(shunt_reason, request_path, optional_seed)
   local raw_uri = tostring(request_path or "/")
   local clean_path = raw_uri:match("^([^?]+)") or "/"
@@ -1579,14 +1821,11 @@ function _M.build_polymorphic_decoy_json(shunt_reason, request_path, optional_se
   local incoming_cursor = raw_uri:match("[?&]cursor=([A-Za-z0-9_%-]+)") or ""
   local secret = resolve_cursor_secret()
 
-  local state = advance_sticky_state(incoming_cursor, clean_path, optional_seed, secret)
-  if ngx and type(ngx.ctx) == "table" then
-    ngx.ctx.oubliette_page = state.page
-  end
+  local state = resolve_deterministic_page_state(incoming_cursor, clean_path, optional_seed, secret)
   local path_slug = extract_path_slug(clean_path)
   local code_prefix = string.upper(path_slug:gsub("[^a-zA-Z0-9]", "")):sub(1, 4)
   if code_prefix == "" then
-    code_prefix = "NS"
+    code_prefix = "REC"
   end
 
   local hop_seed = table.concat({
@@ -1594,51 +1833,117 @@ function _M.build_polymorphic_decoy_json(shunt_reason, request_path, optional_se
     state.session_id,
     tostring(state.page),
     clean_path,
-    string.format("%.0f", state.ts_ms),
+    tostring(state.anchor_epoch),
   }, "|")
   local hop_digest = compute_keyed_digest(secret, hop_seed)
   local hop_hex = extend_hex(secret, hop_digest, state.session_id, 64)
 
-  -- Deterministic realistic batch size in {3, 4, 5} and contiguous cross-page offset
   local item_count = compute_page_item_count(secret, state.session_id, state.page, clean_path)
   local start_offset = compute_page_start_offset(secret, state.session_id, state.page, clean_path)
 
-  local session_digest = compute_keyed_digest(
-    secret,
-    table.concat({ "session-meta", state.session_id, clean_path }, "|")
-  )
-  local sb0 = string.byte(session_digest, 1) or 1
-  local sb1 = string.byte(session_digest, 2) or 2
-  local sb2 = string.byte(session_digest, 3) or 3
+  local sb0 = string.byte(state.session_digest, 1) or 1
+  local sb1 = string.byte(state.session_digest, 2) or 2
+  local sb2 = string.byte(state.session_digest, 3) or 3
 
-  local next_cursor = _M.encode_sticky_cursor({
-    session_id = state.session_id,
-    schema_idx = state.schema_idx,
-    region = state.region,
-    page = state.page + 1,
-    ts_ms = state.ts_ms,
-  }, secret)
-
+  local next_cursor = _M.encode_compact_cursor(state.page + 1, state.anchor_epoch, secret, clean_path)
   local next_id = hop_hex:sub(1, 12)
   local next_url = _M.build_continuation_url(clean_path, next_cursor, next_id)
-  local self_url = (clean_path == "/") and "/api/v1/records" or raw_uri
 
   local region = state.region
-  local stream_name = path_slug ~= "records" and path_slug or STREAMS[(sb2 % #STREAMS) + 1]
   local category = path_slug ~= "records" and path_slug or CATEGORIES[(sb1 % #CATEGORIES) + 1]
-  local generated_at = format_iso_utc_ms(state.ts_ms)
+  local request_ts_ms = (state.anchor_epoch * 1000) - ((state.page - 1) * 300000)
+  local generated_at = format_iso_utc_ms(request_ts_ms)
 
   local esc_cursor = escape_json_string(next_cursor)
   local esc_next = escape_json_string(next_url)
-  local esc_self = escape_json_string(self_url)
+  local esc_clean = escape_json_string(clean_path)
   local esc_region = escape_json_string(region)
 
   local profile = resolve_decoy_schema_profile()
-  local canary_style = (profile == "ledger" or profile == "metrics-series" or state.schema_idx == 1) and "trace_code" or "acct_ref"
+  local canary_style = (profile == "ledger" or profile == "metrics-series") and "trace_code" or "reference_id"
+  if clean_path:find("/export", 1, true) then
+    canary_style = "external_ref"
+  end
   local canary_field, canary_val = build_canary_provenance(state.session_id, state.page, clean_path, canary_style)
   local canary_json_kv = canary_field
     and ('"' .. canary_field .. '":"' .. escape_json_string(canary_val) .. '",')
     or ""
+
+  -- /api/v1/export/records: distinct export_job manifest vs batch-chunk records on ?part= / ?cursor=
+  if clean_path == "/api/v1/export/records" or clean_path:sub(1, 22) == "/api/v1/export/records" then
+    local part_param = raw_uri:match("[?&]part=(%d+)")
+    if not part_param and incoming_cursor == "" then
+      local exp_id = format_base62_id("exp_", hop_digest, 12)
+      local row_count = 8400 + ((sb0 * 193 + sb1 * 17) % 14000)
+      local byte_size = row_count * (340 + (sb2 % 85))
+      local created_at = format_iso_utc_ms((state.anchor_epoch - 184) * 1000)
+      local completed_at = format_iso_utc_ms((state.anchor_epoch - 12) * 1000)
+      local expires_at = format_iso_utc_ms((state.anchor_epoch + 86400) * 1000)
+      local dl_url = "/api/v1/export/records?part=1&cursor=" .. esc_cursor
+      return table.concat({
+        "{",
+        '"id":"', exp_id, '",',
+        '"object":"export_job",',
+        '"format":"jsonl",',
+        '"status":"completed",',
+        canary_json_kv,
+        '"row_count":', tostring(row_count), ',',
+        '"byte_size":', tostring(byte_size), ',',
+        '"created_at":"', created_at, '",',
+        '"completed_at":"', completed_at, '",',
+        '"expires_at":"', expires_at, '",',
+        '"checksum_sha256":"', hop_hex:sub(1, 64), '",',
+        '"download_url":"', escape_json_string(dl_url), '"',
+        "}",
+      })
+    end
+
+    local part_num = math.max(1, math.floor(tonumber(part_param) or state.page))
+    local exp_id = format_base62_id("exp_", state.session_digest, 12)
+    local chunk_parts = {}
+    for idx = 1, item_count do
+      local item_digest = compute_keyed_digest(
+        secret,
+        table.concat({ "expchunk", state.session_id, tostring(part_num), tostring(idx), clean_path }, "|")
+      )
+      local ib0 = string.byte(item_digest, 1) or idx
+      local ib1 = string.byte(item_digest, 2) or (idx * 3)
+      local item_ts_ms = request_ts_ms - (idx * 17321) - ((ib0 * 97 + ib1 * 13) % 8000)
+      local created_at = format_iso_utc_ms(item_ts_ms)
+      local counterparty = COUNTERPARTIES[((ib0 + idx + part_num) % #COUNTERPARTIES) + 1]
+      local currency = CATALOG_CURRENCIES[(ib1 % #CATALOG_CURRENCIES) + 1]
+      local whole = 45 + ((ib0 * 37 + ib1 * 11 + idx * 19) % 4200)
+      local cents = ((ib0 + ib1 * 3 + idx * 7) % 97) + 1
+      local amount = string.format("%d.%02d", whole, cents)
+      local status = RECORD_STATUSES[((ib0 + ib1) % #RECORD_STATUSES) + 1]
+
+      chunk_parts[idx] = table.concat({
+        '{',
+          '"id":"', format_base62_id("rec_", item_digest, 10), '",',
+          '"counterparty":"', escape_json_string(counterparty), '",',
+          '"currency":"', currency, '",',
+          '"amount":', amount, ',',
+          '"status":"', status, '",',
+          '"created_at":"', created_at, '"',
+        '}',
+      })
+    end
+    local next_part_url = "/api/v1/export/records?part=" .. tostring(part_num + 1) .. "&cursor=" .. esc_cursor
+    return table.concat({
+      "{",
+      '"object":"export_chunk",',
+      '"export_id":"', exp_id, '",',
+      '"part":', tostring(part_num), ',',
+      '"format":"jsonl",',
+      canary_json_kv,
+      '"has_more":true,',
+      '"next_cursor":"', esc_cursor, '",',
+      '"next_url":"', escape_json_string(next_part_url), '",',
+      '"request_timestamp":"', generated_at, '",',
+      '"records":[', table.concat(chunk_parts, ","), ']',
+      "}",
+    })
+  end
 
   if profile == "catalog" then
     local catalog_parts = {}
@@ -1650,42 +1955,43 @@ function _M.build_polymorphic_decoy_json(shunt_reason, request_path, optional_se
       )
       local ib0 = string.byte(item_digest, 1) or idx
       local ib1 = string.byte(item_digest, 2) or (idx * 3)
-      local age_ms = ((item_count - idx + 1) * 21317) + ((ib0 * 149 + ib1 * 17) % 14000)
-      local updated_at = format_iso_utc_ms(state.ts_ms - age_ms)
+      local item_ts_ms = request_ts_ms - (idx * 17321) - ((ib0 * 97 + ib1 * 13) % 8000)
+      local created_at = format_iso_utc_ms(item_ts_ms)
       local title = CATALOG_TITLES[((ib0 + seq) % #CATALOG_TITLES) + 1]
       local currency = CATALOG_CURRENCIES[(ib1 % #CATALOG_CURRENCIES) + 1]
-      local unit_price = string.format("%.2f", 19.0 + ((ib0 * 7 + ib1 * 3) % 480) * 0.5)
-      local in_stock = (ib1 % 7 ~= 0) and "true" or "false"
+      local whole = 19 + ((ib0 * 7 + ib1 * 3 + seq) % 480)
+      local cents = ((ib0 + ib1 * 5 + idx * 11) % 97) + 1
+      local unit_price = string.format("%d.%02d", whole, cents)
+      local status = CATALOG_STATUSES[((ib0 + idx) % #CATALOG_STATUSES) + 1]
 
       catalog_parts[idx] = table.concat({
         '{',
+          '"id":"', format_base62_id("itm_", item_digest, 10), '",',
           '"sku":"SKU-', escape_json_string(code_prefix), '-', string.format("%04d", 1000 + seq), '",',
           '"title":"', escape_json_string(title), '",',
           '"category":"', escape_json_string(category), '",',
           '"region":"', esc_region, '",',
           '"currency":"', currency, '",',
           '"unit_price":', unit_price, ',',
-          '"in_stock":', in_stock, ',',
-          '"updated_at":"', updated_at, '"',
+          '"status":"', status, '",',
+          '"created_at":"', created_at, '"',
         '}',
       })
     end
 
     return table.concat({
       "{",
-      '"status":"ok",',
-      '"request_id":"req_', hop_hex:sub(1, 16), '",',
+      '"object":"list",',
+      '"url":"', esc_clean, '",',
+      '"request_id":"', format_base62_id("req_", hop_digest, 12), '",',
       canary_json_kv,
       '"region":"', esc_region, '",',
-      '"generated_at":"', generated_at, '",',
-      '"catalog_items":[', table.concat(catalog_parts, ","), '],',
-      '"pagination":{',
-        '"page":', tostring(state.page), ',',
-        '"page_size":', tostring(item_count), ',',
-        '"has_more":true,',
-        '"next_page_token":"', esc_cursor, '",',
-        '"next_url":"', esc_next, '"',
-      '}',
+      '"limit":', tostring(item_count), ',',
+      '"has_more":true,',
+      '"next_cursor":"', esc_cursor, '",',
+      '"next_url":"', esc_next, '",',
+      '"request_timestamp":"', generated_at, '",',
+      '"items":[', table.concat(catalog_parts, ","), ']',
       "}",
     })
   elseif profile == "ledger" then
@@ -1696,217 +2002,114 @@ function _M.build_polymorphic_decoy_json(shunt_reason, request_path, optional_se
         secret,
         table.concat({ "ldg", state.session_id, tostring(state.page), tostring(idx), clean_path }, "|")
       )
-      local item_hex = extend_hex(secret, item_digest, "ldg" .. tostring(idx), 24)
       local ib0 = string.byte(item_digest, 1) or idx
       local ib1 = string.byte(item_digest, 2) or (idx * 5)
-      local age_ms = ((item_count - idx + 1) * 18211) + ((ib0 * 163 + ib1 * 21) % 16000)
-      local settled_at = format_iso_utc_ms(state.ts_ms - age_ms)
+      local item_ts_ms = request_ts_ms - (idx * 17321) - ((ib0 * 97 + ib1 * 13) % 8000)
+      local created_at = format_iso_utc_ms(item_ts_ms)
       local currency = CATALOG_CURRENCIES[(ib0 % #CATALOG_CURRENCIES) + 1]
-      local amount_cents = 1250 + ((ib0 * 97 + ib1 * 43 + seq * 19) % 85000)
+      local whole = 12 + ((ib0 * 97 + ib1 * 43 + seq * 19) % 8500)
+      local cents = ((ib0 * 3 + ib1 + idx * 7) % 97) + 1
+      local amount = string.format("%d.%02d", whole, cents)
       local direction = (ib1 % 2 == 0) and "credit" or "debit"
       local entry_status = (ib0 % 6 == 0) and "pending_settlement" or "posted"
+      local counterparty = COUNTERPARTIES[((ib0 + seq) % #COUNTERPARTIES) + 1]
 
       entry_parts[idx] = table.concat({
         '{',
-          '"entry_id":"ldg_', item_hex:sub(1, 12), '",',
+          '"id":"', format_base62_id("ldg_", item_digest, 10), '",',
           '"account_code":"GL-', string.format("%04d", 2000 + ((ib0 + seq) % 900)), '",',
+          '"counterparty":"', escape_json_string(counterparty), '",',
           '"region":"', esc_region, '",',
           '"currency":"', currency, '",',
-          '"amount_cents":', tostring(amount_cents), ',',
+          '"amount":', amount, ',',
           '"direction":"', direction, '",',
           '"status":"', entry_status, '",',
-          '"settled_at":"', settled_at, '"',
+          '"created_at":"', created_at, '"',
         '}',
       })
     end
 
     return table.concat({
       "{",
-      '"status":"ok",',
-      '"request_id":"req_', hop_hex:sub(1, 16), '",',
+      '"object":"list",',
+      '"url":"', esc_clean, '",',
+      '"request_id":"', format_base62_id("req_", hop_digest, 12), '",',
       canary_json_kv,
       '"region":"', esc_region, '",',
-      '"generated_at":"', generated_at, '",',
-      '"entries":[', table.concat(entry_parts, ","), '],',
-      '"pagination":{',
-        '"page":', tostring(state.page), ',',
-        '"page_size":', tostring(item_count), ',',
-        '"has_more":true,',
-        '"next_page_token":"', esc_cursor, '",',
-        '"next_url":"', esc_next, '"',
-      '}',
-      "}",
-    })
-  elseif profile == "metrics-series" then
-    return _M.build_telemetry_decoy_json(raw_uri, next_cursor)
-  end
-
-  if state.schema_idx == 0 then
-    -- Schema 0: Partner Records Feed (records[] + pagination.next_page_token)
-    local partner_base = 1000 + ((sb0 * 31 + sb1) % 8000)
-    local records_parts = {}
-
-    for idx = 1, item_count do
-      local seq = start_offset + idx
-      local item_digest = compute_keyed_digest(
-        secret,
-        table.concat({ "rec", state.session_id, tostring(state.page), tostring(idx), clean_path }, "|")
-      )
-      local item_hex = extend_hex(secret, item_digest, "rec" .. tostring(idx), 48)
-      local ib0 = string.byte(item_digest, 1) or idx
-      local ib1 = string.byte(item_digest, 2) or (idx * 3)
-      local age_ms = ((item_count - idx + 1) * 19433) + ((ib0 * 173 + ib1 * 19) % 15000)
-      local updated_at = format_iso_utc_ms(state.ts_ms - age_ms)
-      local item_status = (ib1 % 5 == 0) and "pending_sync" or "active"
-
-      records_parts[idx] = table.concat({
-        '{',
-          '"record_id":"rec_', item_hex:sub(1, 12), '",',
-          '"partner_code":"', escape_json_string(code_prefix), '-', tostring(partner_base + seq), '",',
-          '"resource":"', escape_json_string(path_slug), '",',
-          '"region":"', esc_region, '",',
-          '"status":"', item_status, '",',
-          '"revision":', tostring(100 + seq), ',',
-          '"checksum":"sha256:', item_hex:sub(13, 44), '",',
-          '"updated_at":"', updated_at, '"',
-        '}',
-      })
-    end
-
-    return table.concat({
-      "{",
-      '"status":"ok",',
-      '"request_id":"req_', hop_hex:sub(1, 16), '",',
-      canary_json_kv,
-      '"region":"', esc_region, '",',
-      '"generated_at":"', generated_at, '",',
-      '"records":[', table.concat(records_parts, ","), '],',
-      '"pagination":{',
-        '"page":', tostring(state.page), ',',
-        '"page_size":', tostring(item_count), ',',
-        '"has_more":true,',
-        '"next_page_token":"', esc_cursor, '",',
-        '"next_url":"', esc_next, '"',
-      '}',
-      "}",
-    })
-  elseif state.schema_idx == 1 then
-    -- Schema 1: Sync Event Stream (items[] + shard_cursor)
-    local items_parts = {}
-
-    for idx = 1, item_count do
-      local seq = start_offset + idx
-      local item_digest = compute_keyed_digest(
-        secret,
-        table.concat({ "itm", state.session_id, tostring(state.page), tostring(idx), clean_path }, "|")
-      )
-      local item_hex = extend_hex(secret, item_digest, "itm" .. tostring(idx), 40)
-      local ib0 = string.byte(item_digest, 1) or idx
-      local ib1 = string.byte(item_digest, 2) or (idx * 5)
-      local age_ms = ((item_count - idx + 1) * 14717) + ((ib0 * 139 + ib1 * 23) % 12000)
-      local committed_at = format_iso_utc_ms(state.ts_ms - age_ms)
-
-      items_parts[idx] = table.concat({
-        '{',
-          '"item_id":"itm_', item_hex:sub(1, 12), '",',
-          '"stream":"', escape_json_string(stream_name), '",',
-          '"region":"', esc_region, '",',
-          '"sequence":', tostring(seq), ',',
-          '"revision":', tostring(100 + seq), ',',
-          '"state":"committed",',
-          '"digest":"', item_hex:sub(13, 36), '",',
-          '"committed_at":"', committed_at, '"',
-        '}',
-      })
-    end
-
-    return table.concat({
-      "{",
-      '"ok":true,',
-      '"correlation_id":"cor_', hop_hex:sub(3, 18), '",',
-      canary_json_kv,
-      '"region":"', esc_region, '",',
-      '"page":', tostring(state.page), ',',
-      '"synced_at":"', generated_at, '",',
-      '"items":[', table.concat(items_parts, ","), '],',
-      '"shard_cursor":"', esc_cursor, '",',
+      '"limit":', tostring(item_count), ',',
       '"has_more":true,',
-      '"links":{',
-        '"self":"', esc_self, '",',
-        '"next":"', esc_next, '"',
-      '}',
-      "}",
-    })
-  else
-    -- Schema 2: Ledger / Catalogue Snapshots (snapshots[] + continuation_token)
-    local snap_parts = {}
-
-    for idx = 1, item_count do
-      local seq = start_offset + idx
-      local item_digest = compute_keyed_digest(
-        secret,
-        table.concat({ "snp", state.session_id, tostring(state.page), tostring(idx), clean_path }, "|")
-      )
-      local item_hex = extend_hex(secret, item_digest, "snp" .. tostring(idx), 48)
-      local ib0 = string.byte(item_digest, 1) or idx
-      local ib1 = string.byte(item_digest, 2) or (idx * 7)
-      local age_ms = ((item_count - idx + 1) * 23197) + ((ib0 * 151 + ib1 * 29) % 18000)
-      local captured_at = format_iso_utc_ms(state.ts_ms - age_ms)
-
-      snap_parts[idx] = table.concat({
-        '{',
-          '"snapshot_id":"snp_', item_hex:sub(1, 12), '",',
-          '"partition":"', escape_json_string(path_slug), '-p', string.format("%03d", seq), '",',
-          '"category":"', escape_json_string(category), '",',
-          '"region":"', esc_region, '",',
-          '"version":', tostring(seq), ',',
-          '"published":true,',
-          '"checksum":"sha256:', item_hex:sub(13, 44), '",',
-          '"captured_at":"', captured_at, '"',
-        '}',
-      })
-    end
-
-    return table.concat({
-      "{",
-      '"result":"ok",',
-      '"trace_id":"trc_', hop_hex:sub(5, 20), '",',
-      canary_json_kv,
-      '"region":"', esc_region, '",',
-      '"page":', tostring(state.page), ',',
-      '"captured_at":"', generated_at, '",',
-      '"snapshots":[', table.concat(snap_parts, ","), '],',
-      '"continuation_token":"', esc_cursor, '",',
-      '"has_more":true,',
-      '"links":{',
-        '"self":"', esc_self, '",',
-        '"next":"', esc_next, '"',
-      '}',
+      '"next_cursor":"', esc_cursor, '",',
+      '"next_url":"', esc_next, '",',
+      '"request_timestamp":"', generated_at, '",',
+      '"data":[', table.concat(entry_parts, ","), ']',
       "}",
     })
   end
+
+  -- generic-api & metrics-series list envelope for /api/v1/records and general API routes
+  local data_parts = {}
+  for idx = 1, item_count do
+    local seq = start_offset + idx
+    local item_digest = compute_keyed_digest(
+      secret,
+      table.concat({ "rec", state.session_id, tostring(state.page), tostring(idx), clean_path }, "|")
+    )
+    local ib0 = string.byte(item_digest, 1) or idx
+    local ib1 = string.byte(item_digest, 2) or (idx * 3)
+    local item_ts_ms = request_ts_ms - (idx * 17321) - ((ib0 * 97 + ib1 * 13) % 8000)
+    local created_at = format_iso_utc_ms(item_ts_ms)
+    local counterparty = COUNTERPARTIES[((ib0 + seq) % #COUNTERPARTIES) + 1]
+    local currency = CATALOG_CURRENCIES[(ib1 % #CATALOG_CURRENCIES) + 1]
+    local whole = 38 + ((ib0 * 53 + ib1 * 17 + seq * 13) % 4900)
+    local cents = ((ib0 + ib1 * 7 + idx * 11) % 97) + 1
+    local amount = string.format("%d.%02d", whole, cents)
+    local item_status = RECORD_STATUSES[((ib0 + ib1 + idx) % #RECORD_STATUSES) + 1]
+
+    data_parts[idx] = table.concat({
+      '{',
+        '"id":"', format_base62_id("rec_", item_digest, 10), '",',
+        '"counterparty":"', escape_json_string(counterparty), '",',
+        '"category":"', escape_json_string(category), '",',
+        '"region":"', esc_region, '",',
+        '"currency":"', currency, '",',
+        '"amount":', amount, ',',
+        '"status":"', item_status, '",',
+        '"revision":', tostring(100 + seq), ',',
+        '"created_at":"', created_at, '"',
+      '}',
+    })
+  end
+
+  return table.concat({
+    "{",
+    '"object":"list",',
+    '"url":"', esc_clean, '",',
+    '"request_id":"', format_base62_id("req_", hop_digest, 12), '",',
+    canary_json_kv,
+    '"region":"', esc_region, '",',
+    '"limit":', tostring(item_count), ',',
+    '"has_more":true,',
+    '"next_cursor":"', esc_cursor, '",',
+    '"next_url":"', esc_next, '",',
+    '"request_timestamp":"', generated_at, '",',
+    '"data":[', table.concat(data_parts, ","), ']',
+    "}",
+  })
 end
 
-local function generate_csrf_nonce(clean_path, secret)
-  decoy_sequence = (decoy_sequence + 1) % 1000000
-  local pid = (ngx and ngx.worker and type(ngx.worker.pid) == "function" and ngx.worker.pid()) or 0
-  local req_id = (ngx and ngx.var and ngx.var.request_id) or ""
-  local remote_addr = (ngx and ngx.var and ngx.var.remote_addr) or "edge"
+local function generate_deterministic_csrf_token(state, clean_path, secret)
   local seed = table.concat({
-    "csrf",
+    "csrf-v1",
+    tostring(state.tenant_id or "default"),
     tostring(clean_path or "/dashboard"),
-    string.format("%.0f", now_ms()),
-    tostring(decoy_sequence),
-    tostring(pid),
-    tostring(req_id),
-    tostring(remote_addr),
-    tostring({}),
+    tostring(state.daily_bucket or 0),
+    tostring(state.page or 1),
   }, "|")
   local digest = compute_keyed_digest(secret or resolve_cursor_secret(), seed)
-  return base64url_encode(digest:sub(1, 18))
+  return base64url_encode(digest:sub(1, 24))
 end
 
---- Build a benign enterprise SSO / Workspace Sign-In HTML shell for /dashboard probes.
+--- Build a minimal SSO / Workspace Sign-In HTML shell for /dashboard probes.
 function _M.build_dashboard_decoy_html(request_path, cursor)
   local raw_uri = tostring(request_path or "/dashboard")
   local clean_path = raw_uri:match("^([^?]+)") or "/dashboard"
@@ -1916,38 +2119,22 @@ function _M.build_dashboard_decoy_html(request_path, cursor)
 
   local secret = resolve_cursor_secret()
   local incoming_cursor = raw_uri:match("[?&]cursor=([A-Za-z0-9_%-]+)") or ""
-  local host_region = _M.resolve_host_region()
-  local state_token
-  local state_session = "dashboard"
-  local state_page = 1
-  if type(cursor) == "string" and trim(cursor) ~= "" then
-    state_token = trim(cursor)
-  else
-    local state = advance_sticky_state(incoming_cursor, clean_path, nil, secret, { default_region = host_region })
-    host_region = state.region
-    state_session = state.session_id
-    state_page = state.page
-    if ngx and type(ngx.ctx) == "table" then
-      ngx.ctx.oubliette_page = state.page
-    end
-    state_token = _M.encode_sticky_cursor({
-      session_id = state.session_id,
-      schema_idx = state.schema_idx,
-      region = state.region,
-      page = state.page + 1,
-      ts_ms = state.ts_ms,
-    }, secret)
-  end
+  local state = resolve_deterministic_page_state(incoming_cursor, clean_path, nil, secret)
+  local brand_name = resolve_decoy_brand_name()
+  local state_token = (type(cursor) == "string" and trim(cursor) ~= "")
+    and trim(cursor)
+    or _M.encode_compact_cursor(state.page + 1, state.anchor_epoch, secret, clean_path)
 
-  local csrf_nonce = generate_csrf_nonce(clean_path, secret)
-  local _, canary_val = build_canary_provenance(state_session, state_page, clean_path, "acct_ref")
+  local csrf_token = generate_deterministic_csrf_token(state, clean_path, secret)
+  local _, canary_val = build_canary_provenance(state.session_id, state.page, clean_path, "reference_id")
   local canary_input = canary_val
-    and ('\n      <input type="hidden" name="acct_ref" value="' .. escape_html(canary_val) .. '">')
+    and ('\n      <input type="hidden" name="reference_id" value="' .. escape_html(canary_val) .. '">')
     or ""
-  local safe_csrf = escape_html(csrf_nonce)
+  local safe_brand = escape_html(brand_name)
+  local safe_csrf = escape_html(csrf_token)
   local safe_state = escape_html(state_token)
   local safe_path = escape_html(clean_path)
-  local safe_region = escape_html(host_region)
+  local safe_region = escape_html(state.region)
 
   return table.concat({
     "<!DOCTYPE html>",
@@ -1955,14 +2142,14 @@ function _M.build_dashboard_decoy_html(request_path, cursor)
     "<head>",
     '  <meta charset="utf-8">',
     '  <meta name="viewport" content="width=device-width, initial-scale=1">',
-    "  <title>Northstar Workspace — Sign In</title>",
+    "  <title>" .. safe_brand .. " — Sign In</title>",
     "</head>",
     "<body>",
     '  <main data-region="' .. safe_region .. '">',
-    "    <h1>Northstar Workspace</h1>",
-    "    <p>Sign in with your enterprise single sign-on credentials to continue.</p>",
+    "    <h1>" .. safe_brand .. "</h1>",
+    "    <p>Sign in with your workspace credentials or single sign-on provider to continue.</p>",
     '    <form method="post" action="/auth/session">',
-    '      <input type="hidden" name="csrf_nonce" value="' .. safe_csrf .. '">',
+    '      <input type="hidden" name="csrf_token" value="' .. safe_csrf .. '">',
     '      <input type="hidden" name="state" value="' .. safe_state .. '">',
     '      <input type="hidden" name="return_to" value="' .. safe_path .. '">' .. canary_input,
     "      <div>",
@@ -1970,20 +2157,21 @@ function _M.build_dashboard_decoy_html(request_path, cursor)
     '        <input id="email" name="email" type="email" autocomplete="username" required>',
     "      </div>",
     "      <div>",
-    '        <label for="org">Workspace domain</label>',
-    '        <input id="org" name="org" type="text" autocomplete="organization" placeholder="company.example">',
+    '        <label for="password">Password</label>',
+    '        <input id="password" name="password" type="password" autocomplete="current-password" required>',
     "      </div>",
-    '      <button type="submit">Continue with SSO</button>',
+    '      <button type="submit">Sign in</button>',
     "    </form>",
-    '    <p><a href="/auth/sso?state=' .. safe_state .. '">Sign in using your identity provider</a></p>',
-    '    <p class="meta">Region: ' .. safe_region .. '</p>',
+    '    <p><a href="/auth/sso?state=' .. safe_state .. '">Continue with SSO</a></p>',
+    '    <p class="meta">Region: ' .. safe_region .. "</p>",
     "  </main>",
     "</body>",
     "</html>",
   }, "\n")
 end
 
---- Build a synthetic service-metrics JSON stub for /telemetry probes.
+--- Build a route-specific /telemetry JSON response according to TELEMETRY_DECOY_STYLE:
+--- "status-summary" (default), "auth-shell", or "metrics-stub".
 function _M.build_telemetry_decoy_json(request_path, cursor)
   local raw_uri = tostring(request_path or "/telemetry")
   local clean_path = raw_uri:match("^([^?]+)") or "/telemetry"
@@ -1993,23 +2181,52 @@ function _M.build_telemetry_decoy_json(request_path, cursor)
 
   local secret = resolve_cursor_secret()
   local incoming_cursor = raw_uri:match("[?&]cursor=([A-Za-z0-9_%-]+)") or ""
-  local state = advance_sticky_state(incoming_cursor, clean_path, nil, secret, { default_region = _M.resolve_host_region() })
-  if ngx and type(ngx.ctx) == "table" then
-    ngx.ctx.oubliette_page = state.page
+  local state = resolve_deterministic_page_state(incoming_cursor, clean_path, nil, secret)
+  local style = resolve_telemetry_decoy_style()
+  local brand_name = resolve_decoy_brand_name()
+  local service_name = slugify_service_name(brand_name)
+  local api_version = resolve_decoy_api_version()
+  local checked_at = format_iso_utc_ms(state.anchor_epoch * 1000)
+
+  local canary_field, canary_val = build_canary_provenance(state.session_id, state.page, clean_path, "trace_code")
+  local canary_json_kv = canary_field
+    and ('"' .. canary_field .. '":"' .. escape_json_string(canary_val) .. '",')
+    or ""
+
+  if style == "auth-shell" then
+    return table.concat({
+      "{",
+      '"service":"', escape_json_string(service_name), '",',
+      '"status":"authentication_required",',
+      canary_json_kv,
+      '"sso_enabled":true,',
+      '"login_url":"/dashboard",',
+      '"region":"', escape_json_string(state.region), '",',
+      '"api_version":"', escape_json_string(api_version), '",',
+      '"checked_at":"', checked_at, '"',
+      "}",
+    })
+  elseif style == "status-summary" then
+    local b0 = string.byte(state.session_digest, 1) or 12
+    local build_num = 1 + (b0 % 9)
+    local build_str = "2026.04.18-r" .. tostring(build_num)
+    return table.concat({
+      "{",
+      '"service":"', escape_json_string(service_name), '",',
+      '"status":"operational",',
+      canary_json_kv,
+      '"region":"', escape_json_string(state.region), '",',
+      '"api_version":"', escape_json_string(api_version), '",',
+      '"uptime_pct":99.98,',
+      '"build":"', build_str, '",',
+      '"checked_at":"', checked_at, '"',
+      "}",
+    })
   end
 
-  local next_cursor
-  if type(cursor) == "string" and trim(cursor) ~= "" then
-    next_cursor = trim(cursor)
-  else
-    next_cursor = _M.encode_sticky_cursor({
-      session_id = state.session_id,
-      schema_idx = state.schema_idx,
-      region = state.region,
-      page = state.page + 1,
-      ts_ms = state.ts_ms,
-    }, secret)
-  end
+  local next_cursor = (type(cursor) == "string" and trim(cursor) ~= "")
+    and trim(cursor)
+    or _M.encode_compact_cursor(state.page + 1, state.anchor_epoch, secret, clean_path)
 
   local digest = compute_keyed_digest(
     secret,
@@ -2017,9 +2234,8 @@ function _M.build_telemetry_decoy_json(request_path, cursor)
       "metrics",
       state.session_id,
       tostring(state.page),
-      string.format("%.0f", state.ts_ms),
+      tostring(state.anchor_epoch),
       clean_path,
-      next_cursor,
     }, "|")
   )
   local b0 = string.byte(digest, 1) or 12
@@ -2047,19 +2263,15 @@ function _M.build_telemetry_decoy_json(request_path, cursor)
   local pool_p95 = string.format("%.3f", 0.420 + ((b5 * 11 + b2) % 270) * 0.001)
 
   local next_url = _M.build_continuation_url(clean_path, next_cursor)
-  local generated_at = format_iso_utc_ms(state.ts_ms)
-  local canary_field, canary_val = build_canary_provenance(state.session_id, state.page, clean_path, "trace_code")
-  local canary_json_kv = canary_field
-    and ('"' .. canary_field .. '":"' .. escape_json_string(canary_val) .. '",')
-    or ""
+  local generated_at = format_iso_utc_ms((state.anchor_epoch * 1000) - ((state.page - 1) * 300000))
 
   return table.concat({
     "{",
-    '"status":"ok",',
-    '"service":"northstar-api-gateway",',
-    '"service_health":"healthy",',
+    '"service":"', escape_json_string(service_name), '",',
+    '"status":"operational",',
     canary_json_kv,
     '"region":"', escape_json_string(state.region), '",',
+    '"api_version":"', escape_json_string(api_version), '",',
     '"window_seconds":300,',
     '"generated_at":"', generated_at, '",',
     '"series":[',
@@ -2348,6 +2560,67 @@ local function check_origin_access_rejection()
   end
 end
 
+local function compute_ratelimit_remaining(path, page)
+  local cursor_tok = (ngx and type(ngx.ctx) == "table" and tostring(ngx.ctx.oubliette_cursor_token or "")) or ""
+  local sess_id = (ngx and type(ngx.ctx) == "table" and tostring(ngx.ctx.oubliette_session_id or "")) or ""
+  local remote_addr = (ngx and ngx.var and tostring(ngx.var.remote_addr or "")) or ""
+  local seed = table.concat({ "rl", tostring(path or "/"), cursor_tok, sess_id, remote_addr, tostring(page or 1) }, "|")
+  local digest = compute_keyed_digest(resolve_cursor_secret(), seed)
+  local b0 = string.byte(digest, 1) or 7
+  local used = (b0 % 37) + math.max(1, math.floor(tonumber(page) or 1))
+  return math.max(1, DEFAULT_RATE_LIMIT - used)
+end
+
+local function is_no_store_route(normalized_path, raw_uri)
+  if path_matches_entry(normalized_path, "/dashboard") or normalized_path:sub(1, 5) == "/auth" then
+    return true
+  end
+  if normalized_path == "/api/v1/export/records" or normalized_path:sub(1, 22) == "/api/v1/export/records" then
+    local uri = tostring(raw_uri or "")
+    if uri:match("[?&]part=") or uri:match("[?&]cursor=") then
+      return true
+    end
+  end
+  if path_matches_entry(normalized_path, "/telemetry") and resolve_telemetry_decoy_style() == "auth-shell" then
+    return true
+  end
+  return false
+end
+
+local function apply_decoy_body_headers(normalized_path, raw_uri, body)
+  if not ngx or not ngx.header then
+    return
+  end
+  if type(body) == "string" and body ~= "" then
+    ngx.header["ETag"] = '"' .. sha256_hex(body):sub(1, 24) .. '"'
+  end
+  local anchor_sec = (ngx and type(ngx.ctx) == "table" and tonumber(ngx.ctx.oubliette_anchor_epoch)) or now_seconds()
+  ngx.header["Last-Modified"] = os.date("!%a, %d %b %Y %H:%M:%S GMT", math.floor(anchor_sec))
+  if is_no_store_route(normalized_path, raw_uri) then
+    ngx.header["Cache-Control"] = "no-store"
+  else
+    ngx.header["Cache-Control"] = "private, max-age=15"
+  end
+  if path_matches_entry(normalized_path, "/dashboard") then
+    ngx.header["X-Frame-Options"] = "DENY"
+    ngx.header["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; form-action 'self'"
+    ngx.header["Referrer-Policy"] = "no-referrer"
+  end
+end
+
+local function maybe_apply_latency_jitter()
+  local max_ms = resolve_decoy_latency_jitter_ms()
+  if max_ms <= 0 or not ngx or type(ngx.sleep) ~= "function" then
+    return
+  end
+  local seed = tostring(now_ms()) .. "|" .. tostring(decoy_sequence)
+  local digest = compute_keyed_digest(resolve_cursor_secret(), seed)
+  local b0 = string.byte(digest, 1) or 1
+  local b1 = string.byte(digest, 2) or 1
+  local jitter_ms = ((b0 * 256 + b1) % max_ms) + 1
+  pcall(ngx.sleep, jitter_ms / 1000)
+end
+
 --- Strip all egress X-Oubliette-* headers and set realistic OpenResty/app response headers
 --- without overriding headers already supplied by upstream or route handlers.
 function _M.apply_egress_headers()
@@ -2358,33 +2631,38 @@ function _M.apply_egress_headers()
     return
   end
 
-  if not has_response_header("X-Request-ID") then
-    ngx.header["X-Request-ID"] = generate_request_id()
+  if not has_response_header("X-Request-Id") then
+    ngx.header["X-Request-Id"] = generate_request_id()
   end
 
   local path = normalize_request_path()
+  local raw_uri = (ngx and ngx.var and ngx.var.request_uri) or path
   local is_public_dir = (path == "/robots.txt" or path == "/lure")
 
   if not is_public_dir then
-    if not has_response_header("X-RateLimit-Limit") then
-      ngx.header["X-RateLimit-Limit"] = tostring(DEFAULT_RATE_LIMIT)
+    if not has_response_header("RateLimit-Limit") then
+      ngx.header["RateLimit-Limit"] = tostring(DEFAULT_RATE_LIMIT)
     end
-    if not has_response_header("X-RateLimit-Remaining") then
+    if not has_response_header("RateLimit-Remaining") then
       local page = 1
       if ngx and type(ngx.ctx) == "table" and tonumber(ngx.ctx.oubliette_page) then
         page = math.max(1, math.floor(tonumber(ngx.ctx.oubliette_page)))
       end
-      ngx.header["X-RateLimit-Remaining"] = tostring(math.max(1, DEFAULT_RATE_LIMIT - page))
+      ngx.header["RateLimit-Remaining"] = tostring(compute_ratelimit_remaining(path, page))
     end
-    if not has_response_header("X-RateLimit-Reset") then
+    if not has_response_header("RateLimit-Reset") then
       local now_sec = (ngx and type(ngx.time) == "function" and ngx.time()) or now_seconds()
       local reset_epoch = (math.floor(now_sec / 60) + 1) * 60
-      ngx.header["X-RateLimit-Reset"] = tostring(reset_epoch)
+      ngx.header["RateLimit-Reset"] = tostring(reset_epoch)
     end
   end
 
-  if not has_response_header("X-Powered-By") then
-    ngx.header["X-Powered-By"] = "OpenResty"
+  if not has_response_header("Vary") then
+    ngx.header["Vary"] = "Accept-Encoding, Authorization"
+  end
+
+  if not has_response_header("X-Api-Version") then
+    ngx.header["X-Api-Version"] = resolve_decoy_api_version()
   end
 
   if not has_response_header("X-Content-Type-Options") then
@@ -2394,8 +2672,10 @@ function _M.apply_egress_headers()
   if not has_response_header("Cache-Control") then
     if is_public_dir then
       ngx.header["Cache-Control"] = "public, max-age=300"
-    else
+    elseif is_no_store_route(path, raw_uri) then
       ngx.header["Cache-Control"] = "no-store"
+    else
+      ngx.header["Cache-Control"] = "private, max-age=15"
     end
   end
 end
@@ -2420,6 +2700,7 @@ end
 
 --- Fail-closed embedded 200 OK /lure directory HTML helper.
 function _M.serve_lure()
+  local body = build_lure_html(resolve_decoy_brand_name())
   ngx.status = ngx.HTTP_OK
   ngx.header["Content-Type"] = "text/html; charset=utf-8"
   ngx.header["Cache-Control"] = "public, max-age=300"
@@ -2428,9 +2709,9 @@ function _M.serve_lure()
   local method = (ngx and ngx.req and type(ngx.req.get_method) == "function" and ngx.req.get_method()) or "GET"
   if method ~= "HEAD" then
     if ngx.print then
-      ngx.print(LURE_HTML_BODY)
+      ngx.print(body)
     elseif ngx.say then
-      ngx.say(LURE_HTML_BODY)
+      ngx.say(body)
     end
   end
   return ngx.exit(ngx.HTTP_OK)
@@ -2443,35 +2724,37 @@ function _M.build_neutral_paginated_fallback(request_path)
     clean_path = "/"
   end
   local secret = resolve_cursor_secret()
-  local next_token = _M.generate_opaque_cursor("fallback", clean_path, 1, secret)
-  local canary_field, canary_val = build_canary_provenance("fallback", 1, clean_path, "acct_ref")
+  local daily_bucket = math.floor(now_seconds() / 86400)
+  local anchor_epoch = (daily_bucket - 1) * 86400 + 43200
+  local next_token = _M.encode_compact_cursor(1, anchor_epoch, secret, clean_path)
+  local canary_field, canary_val = build_canary_provenance("fallback", 1, clean_path, "reference_id")
   local canary_json_kv = canary_field
     and ('"' .. canary_field .. '":"' .. escape_json_string(canary_val) .. '",')
     or ""
   return table.concat({
     "{",
-    '"status":"ok",',
+    '"object":"list",',
+    '"url":"', escape_json_string(clean_path), '",',
     canary_json_kv,
-    '"records":[],',
-    '"pagination":{',
-      '"next_page_token":"', escape_json_string(next_token), '",',
-      '"has_more":false',
-    '}',
+    '"data":[],',
+    '"has_more":false,',
+    '"next_cursor":"', escape_json_string(next_token), '"',
     "}",
   })
 end
 
 --- Fail-closed embedded 200 OK route-shaped decoy fallback helper.
 function _M.fallback_trap(shunt_reason)
+  maybe_apply_latency_jitter()
   local normalized_path = normalize_request_path()
   local raw_uri = (ngx and ngx.var and ngx.var.request_uri) or normalized_path
 
   ngx.status = ngx.HTTP_OK
-  ngx.header["Cache-Control"] = "no-store"
 
   if path_matches_entry(normalized_path, "/dashboard") then
     local body = _M.build_dashboard_decoy_html(raw_uri)
     ngx.header["Content-Type"] = "text/html; charset=utf-8"
+    apply_decoy_body_headers(normalized_path, raw_uri, body)
     _M.strip_egress_headers()
     _M.apply_egress_headers()
     ngx.say(body)
@@ -2481,6 +2764,7 @@ function _M.fallback_trap(shunt_reason)
   if path_matches_entry(normalized_path, "/telemetry") then
     local body = _M.build_telemetry_decoy_json(raw_uri)
     ngx.header["Content-Type"] = "application/json; charset=utf-8"
+    apply_decoy_body_headers(normalized_path, raw_uri, body)
     _M.strip_egress_headers()
     _M.apply_egress_headers()
     ngx.say(body)
@@ -2494,6 +2778,7 @@ function _M.fallback_trap(shunt_reason)
     body = _M.build_polymorphic_decoy_json(shunt_reason, raw_uri)
   end
   ngx.header["Content-Type"] = "application/json; charset=utf-8"
+  apply_decoy_body_headers(normalized_path, raw_uri, body)
   _M.strip_egress_headers()
   _M.apply_egress_headers()
   ngx.say(body)
@@ -3065,15 +3350,16 @@ local function route_to_origin(attach_layer_header, action_name, reason, mode_in
 end
 
 local function serve_edge_decoy(reason)
+  maybe_apply_latency_jitter()
   local normalized_path = normalize_request_path()
   local raw_uri = (ngx and ngx.var and ngx.var.request_uri) or normalized_path
 
   ngx.status = ngx.HTTP_OK
-  ngx.header["Cache-Control"] = "no-store"
 
   if path_matches_entry(normalized_path, "/dashboard") then
     local body = _M.build_dashboard_decoy_html(raw_uri)
     ngx.header["Content-Type"] = "text/html; charset=utf-8"
+    apply_decoy_body_headers(normalized_path, raw_uri, body)
     _M.strip_egress_headers()
     _M.apply_egress_headers()
     ngx.say(body)
@@ -3083,6 +3369,7 @@ local function serve_edge_decoy(reason)
   if path_matches_entry(normalized_path, "/telemetry") then
     local body = _M.build_telemetry_decoy_json(raw_uri)
     ngx.header["Content-Type"] = "application/json; charset=utf-8"
+    apply_decoy_body_headers(normalized_path, raw_uri, body)
     _M.strip_egress_headers()
     _M.apply_egress_headers()
     ngx.say(body)
@@ -3091,6 +3378,7 @@ local function serve_edge_decoy(reason)
 
   local body = _M.build_polymorphic_decoy_json(reason, raw_uri)
   ngx.header["Content-Type"] = "application/json; charset=utf-8"
+  apply_decoy_body_headers(normalized_path, raw_uri, body)
   _M.strip_egress_headers()
   _M.apply_egress_headers()
   ngx.say(body)

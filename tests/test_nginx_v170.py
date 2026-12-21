@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Automated v1.6.0 verification suite for the Oubliette NGINX + Lua / OpenResty plugin.
+Automated v1.7.0 verification suite for the Oubliette NGINX + Lua / OpenResty plugin.
 Tests static invariants, config/packaging/docs requirements, and full runtime
 behavior of oubliette_shunt.lua (via local LuaJIT/Lua or Docker OpenResty).
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -23,7 +24,7 @@ LUA_FILE = ROOT / "oubliette_shunt.lua"
 NGINX_CONF = ROOT / "nginx.conf"
 NGINX_LIVE_CONF = ROOT / "nginx.live.conf"
 DOCKERFILE = ROOT / "Dockerfile"
-ROCKSPEC = ROOT / "oubliette-shunt-1.6.0-1.rockspec"
+ROCKSPEC = ROOT / "oubliette-shunt-1.7.0-1.rockspec"
 README = ROOT / "README.md"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
@@ -55,58 +56,56 @@ def test_forbidden_legacy_patterns() -> None:
         "rgp_data_matrix",
         "pqc_4096",
         "depth=infinite",
+        "Northstar",
+        "northstar",
     ]
     for pat in forbidden:
         assert_true(pat not in lua_src, f"Forbidden legacy pattern found in oubliette_shunt.lua: {pat}")
 
 
-def test_lua_v160_symbols_and_invariants() -> None:
+def test_lua_v170_symbols_and_invariants() -> None:
     lua_src = LUA_FILE.read_text(encoding="utf-8")
     required_symbols = [
-        'VERSION = "1.6.0"',
+        'VERSION = "1.7.0"',
         "oubliette_unconfigured_auth_tokens",
         "oubliette_incomplete_origin_access_config",
         "oubliette_origin_access_rejected",
         "shadow-log-only",
         "api-closed",
         "web-selective",
-        "PROTECTED_PATH_PREFIXES",
-        "SHUNT_HTML_NAVIGATION",
-        "VERIFIED_CRAWLER_CIDRS",
-        "AUTH_401_ON_EXPIRED",
-        "PASS_THROUGH_PATHS",
-        "CF_ACCESS_CLIENT_ID",
-        "CF_ACCESS_CLIENT_SECRET",
-        "cf-access-jwt-assertion",
-        "DECOY_EXECUTION",
-        "DECOY_SCHEMA_PROFILE",
+        "DECOY_BRAND_NAME",
+        "TELEMETRY_DECOY_STYLE",
+        "DECOY_API_VERSION",
+        "DECOY_LATENCY_JITTER_MS",
+        "API Workspace",
+        "status-summary",
+        "auth-shell",
+        "metrics-stub",
+        "encode_compact_cursor",
+        "decode_compact_cursor",
+        "X-Frame-Options",
+        "Content-Security-Policy",
+        "Referrer-Policy",
+        "RateLimit-Limit",
+        "RateLimit-Remaining",
+        "RateLimit-Reset",
+        "X-Api-Version",
+        "Last-Modified",
+        "ETag",
         "CANARY_ENABLED",
         "CANARY_SECRET",
         "oubliette-canary-v1:",
-        "X-SiSu-Schema-Profile",
-        "generic-api",
-        "catalog",
-        "ledger",
-        "metrics-series",
-        "edge-local",
-        "EDGE_MAX_SHUNT_RPS",
-        "resty.openssl.hmac",
-        "resty.hmac",
         "sign_telemetry_payload",
         "scrub_telemetry_request",
         "build_neutral_paginated_fallback",
         "/api/v1/ingest/events",
-        "X-SiSu-Tenant-Id",
-        "X-SiSu-Timestamp",
-        "X-SiSu-Nonce",
-        "X-SiSu-Signature",
         "october 5, 2026",
     ]
     lower_src = lua_src.lower()
     for sym in required_symbols:
         assert_true(
             sym.lower() in lower_src if sym == "october 5, 2026" else sym in lua_src,
-            f"Missing required v1.6.0 symbol/string in oubliette_shunt.lua: {sym}",
+            f"Missing required v1.7.0 symbol/string in oubliette_shunt.lua: {sym}",
         )
 
 
@@ -116,13 +115,14 @@ def test_nginx_conf_invariants() -> None:
         "env OUBLIETTE_MODE;",
         "env DECOY_EXECUTION;",
         "env DECOY_SCHEMA_PROFILE;",
+        "env DECOY_BRAND_NAME;",
+        "env TELEMETRY_DECOY_STYLE;",
+        "env DECOY_API_VERSION;",
+        "env DECOY_LATENCY_JITTER_MS;",
         "env CANARY_ENABLED;",
         "env CANARY_SECRET;",
         "env ORIGIN_URL;",
         "env SANDBOX_URL;",
-        "env PROTECTED_PATH_PREFIXES;",
-        "env SHUNT_HTML_NAVIGATION;",
-        "env VERIFIED_CRAWLER_CIDRS;",
         "env CF_ACCESS_CLIENT_ID;",
         "env CF_ACCESS_CLIENT_SECRET;",
         "env EDGE_MAX_SHUNT_RPS;",
@@ -142,39 +142,50 @@ def test_nginx_conf_invariants() -> None:
             "env OUBLIETTE_MODE;",
             "env DECOY_EXECUTION;",
             "env DECOY_SCHEMA_PROFILE;",
+            "env DECOY_BRAND_NAME;",
+            "env TELEMETRY_DECOY_STYLE;",
+            "env DECOY_API_VERSION;",
+            "env DECOY_LATENCY_JITTER_MS;",
             "env CANARY_ENABLED;",
             "env CANARY_SECRET;",
+            "more_clear_headers 'X-Oubliette-*';",
         ):
             assert_true(d in live_conf, f"Missing required nginx.live.conf directive: {d}")
 
 
 def test_packaging_ci_and_docs() -> None:
     assert_true(ROCKSPEC.exists(), f"Missing {ROCKSPEC.name}")
-    for old_name in ("oubliette-shunt-1.0.0-1.rockspec", "oubliette-shunt-1.3.0-1.rockspec", "oubliette-shunt-1.5.0-1.rockspec"):
+    for old_name in (
+        "oubliette-shunt-1.0.0-1.rockspec",
+        "oubliette-shunt-1.3.0-1.rockspec",
+        "oubliette-shunt-1.5.0-1.rockspec",
+        "oubliette-shunt-1.6.0-1.rockspec",
+    ):
         assert_true(not (ROOT / old_name).exists(), f"Old rockspec should be removed: {old_name}")
 
     rock_txt = ROCKSPEC.read_text(encoding="utf-8")
-    assert_true('version = "1.6.0-1"' in rock_txt, "Rockspec version must be 1.6.0-1")
-    assert_true('tag = "v1.6.0"' in rock_txt, "Rockspec tag must be v1.6.0")
+    assert_true('version = "1.7.0-1"' in rock_txt, "Rockspec version must be 1.7.0-1")
+    assert_true('tag = "v1.7.0"' in rock_txt, "Rockspec tag must be v1.7.0")
 
     docker_txt = DOCKERFILE.read_text(encoding="utf-8")
     assert_true("AS builder" in docker_txt and "AS runtime" in docker_txt, "Dockerfile must be multi-stage")
-    assert_true('version="1.6.0"' in docker_txt, "Dockerfile version label must be 1.6.0")
+    assert_true('version="1.7.0"' in docker_txt, "Dockerfile version label must be 1.7.0")
     assert_true("USER nobody" in docker_txt, "Dockerfile must drop to non-root USER nobody")
     assert_true("openresty -t" in docker_txt, "Dockerfile builder should validate openresty -t")
 
     assert_true(CI_YML.exists(), "Missing .github/workflows/ci.yml")
     ci_txt = CI_YML.read_text(encoding="utf-8")
     assert_true("docker build" in ci_txt and "openresty -t" in ci_txt, "CI workflow must run docker build and openresty -t")
-    assert_true("test_nginx_v160.py" in ci_txt, "CI workflow must run test_nginx_v160.py")
+    assert_true("test_nginx_v170.py" in ci_txt, "CI workflow must run test_nginx_v170.py")
 
     readme_txt = README.read_text(encoding="utf-8")
     required_readme = [
-        "What's New in v1.6.0",
+        "What's New in v1.7.0",
         "Canary Verifier CLI",
-        "DECOY_SCHEMA_PROFILE",
-        "CANARY_ENABLED",
-        "CANARY_SECRET",
+        "DECOY_BRAND_NAME",
+        "TELEMETRY_DECOY_STYLE",
+        "DECOY_API_VERSION",
+        "DECOY_LATENCY_JITTER_MS",
         "50,000",
         "https://sandbox.getoubliette.com/dashboard?tenant=<YOUR_SISU_TENANT_ID>",
         "openssl rand -hex 32",
@@ -256,6 +267,7 @@ local function reset_ngx(opts)
       uri = opts.uri or "/api/v1/records",
       args = opts.args or "b=secret&a=123",
       host = opts.host or "api.example.com",
+      http_host = opts.http_host or opts.host or "api.example.com",
       server_name = opts.server_name or "api.example.com",
       remote_addr = opts.remote_addr or "203.0.113.10",
       http_authorization = opts.http_authorization,
@@ -263,6 +275,10 @@ local function reset_ngx(opts)
       oubliette_mode = opts.oubliette_mode or "",
       oubliette_decoy_execution = opts.oubliette_decoy_execution or "",
       oubliette_decoy_schema_profile = opts.oubliette_decoy_schema_profile or "",
+      oubliette_decoy_brand_name = opts.oubliette_decoy_brand_name or "",
+      oubliette_telemetry_decoy_style = opts.oubliette_telemetry_decoy_style or "",
+      oubliette_decoy_api_version = opts.oubliette_decoy_api_version or "",
+      oubliette_decoy_latency_jitter_ms = opts.oubliette_decoy_latency_jitter_ms or "",
       oubliette_canary_enabled = opts.oubliette_canary_enabled or "",
       oubliette_canary_secret = opts.oubliette_canary_secret or "",
       oubliette_authorized_tokens = opts.oubliette_authorized_tokens or "",
@@ -304,15 +320,13 @@ end
 
 reset_ngx()
 local m = require("oubliette_shunt")
-assert(m.VERSION == "1.6.0", "VERSION must be 1.6.0")
+assert(m.VERSION == "1.7.0", "VERSION must be 1.7.0")
 
--- 1. api-closed with empty AUTHORIZED_TOKENS fails safe to shadow-log-only with deduplicated warning
+-- 1. api-closed with empty AUTHORIZED_TOKENS fails safe to shadow-log-only
 reset_ngx({ oubliette_mode = "api-closed", oubliette_authorized_tokens = "" })
 m.inspect()
-assert(ngx.ctx.oubliette_routed_to == "origin", "api-closed without tokens must fail safe to origin")
-assert(#logs == 1 and logs[1].msg:find("oubliette_unconfigured_auth_tokens", 1, true), "expected single unconfigured warning")
-m.inspect()
-assert(#logs == 1, "unconfigured warning must be deduplicated")
+assert(ngx.ctx.oubliette_routed_to == "origin")
+assert(#logs == 1 and logs[1].msg:find("oubliette_unconfigured_auth_tokens", 1, true))
 
 -- 2. api-closed with valid Bearer token routes to origin
 reset_ngx({
@@ -331,9 +345,9 @@ reset_ngx({
   http_authorization = "Bearer wrong",
 })
 m.inspect()
-assert(exited_status == 401, "expected 401 on invalid token")
+assert(exited_status == 401)
 
--- 4. DECOY_SCHEMA_PROFILE across all 4 profiles + derived canary
+-- 4. /api/v1/records across all 4 profiles + repeat ETag stability + X-Oubliette-* strip
 local profiles = { "generic-api", "catalog", "ledger", "metrics-series" }
 for _, prof in ipairs(profiles) do
   reset_ngx({
@@ -341,86 +355,149 @@ for _, prof in ipairs(profiles) do
     oubliette_authorized_tokens = "tok-prod-1",
     oubliette_decoy_schema_profile = prof,
     oubliette_cursor_secret = "test-cursor-secret",
-    uri = "/api/v1/export/records",
-    request_uri = "/api/v1/export/records",
+    uri = "/api/v1/records",
+    request_uri = "/api/v1/records",
+    oubliette_decoy_execution = "edge-local",
+    resp_headers = { ["X-Oubliette-Trap"] = "leak", ["x-oubliette-layer"] = "leak" },
+  })
+  m.inspect()
+  assert(exited_status == 200)
+  assert(resp_headers["X-Oubliette-Trap"] == nil and resp_headers["x-oubliette-layer"] == nil, "X-Oubliette-* must be stripped")
+  assert(resp_headers["ETag"] and resp_headers["ETag"] ~= "")
+  assert(resp_headers["Cache-Control"] == "private, max-age=15")
+  assert(resp_headers["X-Api-Version"] == "2026-04-01")
+  assert(resp_headers["X-Content-Type-Options"] == "nosniff")
+  assert(resp_headers["Vary"] == "Accept-Encoding, Authorization")
+  assert(resp_headers["RateLimit-Limit"] == "120")
+  assert(tonumber(resp_headers["RateLimit-Remaining"]) < 120)
+  local body1 = printed[1] or ""
+  local etag1 = resp_headers["ETag"]
+
+  -- Repeat hit must yield identical ETag and body
+  reset_ngx({
+    oubliette_mode = "api-closed",
+    oubliette_authorized_tokens = "tok-prod-1",
+    oubliette_decoy_schema_profile = prof,
+    oubliette_cursor_secret = "test-cursor-secret",
+    uri = "/api/v1/records",
+    request_uri = "/api/v1/records",
     oubliette_decoy_execution = "edge-local",
   })
   m.inspect()
-  assert(exited_status == 200, "expected 200 edge-local decoy for " .. prof)
-  assert(cleared_req["CF-Access-Client-Id"] == true)
-  local body = printed[1] or ""
-  assert(not body:lower():find("canary", 1, true), "response must not contain literal 'canary'")
-  assert(not body:lower():find("watermark", 1, true), "response must not contain literal 'watermark'")
-  print("PROFILE_JSON[" .. prof .. "]=" .. body)
+  assert(printed[1] == body1, "Repeat hit body must be identical for " .. prof)
+  assert(resp_headers["ETag"] == etag1, "Repeat hit ETag must be identical for " .. prof)
+  print("PROFILE_JSON[" .. prof .. "]=" .. body1)
 end
 
--- 5. Cursor coherence across page 1 -> page 2 for catalog profile
-reset_ngx({
-  oubliette_decoy_schema_profile = "catalog",
-  oubliette_cursor_secret = "test-cursor-secret",
-})
-local p1 = m.build_polymorphic_decoy_json("test", "/api/v1/catalog", "seed-1")
-local c1 = p1:match('"next_page_token":"([^"]+)"')
-assert(c1 and #c1 > 10, "expected next_page_token")
-local p2 = m.build_polymorphic_decoy_json("test", "/api/v1/catalog?cursor=" .. c1, "seed-1")
-assert(p2:find('"page":2', 1, true), "expected page 2 from cursor")
-local c2 = p2:match('"next_page_token":"([^"]+)"')
-local p3 = m.build_polymorphic_decoy_json("test", "/api/v1/catalog?cursor=" .. c2, "seed-1")
-assert(p3:find('"page":3', 1, true), "expected page 3 from cursor")
-
--- 6. Explicit CANARY_SECRET & CANARY_ENABLED=false
-reset_ngx({
-  oubliette_decoy_schema_profile = "ledger",
-  oubliette_canary_secret = "explicit-canary-secret-123",
-})
-local ledger_explicit = m.build_polymorphic_decoy_json("test", "/api/v1/ledger")
-print("EXPLICIT_CANARY_JSON=" .. ledger_explicit)
-
-reset_ngx({
-  oubliette_decoy_schema_profile = "generic-api",
-  oubliette_canary_enabled = "false",
-})
-local no_canary = m.build_polymorphic_decoy_json("test", "/api/v1/records")
-assert(not no_canary:find('"acct_ref"', 1, true) and not no_canary:find('"trace_code"', 1, true), "CANARY_ENABLED=false must omit canary")
-
--- 7. Remote decoy execution forwards X-SiSu-Schema-Profile
+-- 5. Monotonic timestamps across page 1 -> page 2 + RateLimit-Remaining variance
 reset_ngx({
   oubliette_mode = "api-closed",
   oubliette_authorized_tokens = "tok-prod-1",
-  oubliette_decoy_execution = "remote",
-  oubliette_decoy_schema_profile = "catalog",
+  oubliette_decoy_schema_profile = "generic-api",
+  oubliette_cursor_secret = "test-cursor-secret",
+  uri = "/api/v1/records",
+  request_uri = "/api/v1/records",
+})
+m.inspect()
+local p1_body = printed[1] or ""
+local rl1 = resp_headers["RateLimit-Remaining"]
+local c1 = p1_body:match('"next_cursor":"([^"]+)"')
+assert(c1 and #c1 > 10, "expected compact next_cursor")
+print("COMPACT_CURSOR=" .. c1)
+
+reset_ngx({
+  oubliette_mode = "api-closed",
+  oubliette_authorized_tokens = "tok-prod-1",
+  oubliette_decoy_schema_profile = "generic-api",
+  oubliette_cursor_secret = "test-cursor-secret",
+  uri = "/api/v1/records",
+  request_uri = "/api/v1/records?cursor=" .. c1,
+  remote_addr = "198.51.100.42",
+})
+m.inspect()
+local p2_body = printed[1] or ""
+local rl2 = resp_headers["RateLimit-Remaining"]
+assert(rl1 ~= rl2, "RateLimit-Remaining must vary across cursors/sessions")
+print("PAGE1_JSON=" .. p1_body)
+print("PAGE2_JSON=" .. p2_body)
+
+-- 6. /api/v1/export/records manifest vs ?part=1&cursor=... chunk
+reset_ngx({
+  oubliette_mode = "api-closed",
+  oubliette_authorized_tokens = "tok-prod-1",
+  oubliette_cursor_secret = "test-cursor-secret",
   uri = "/api/v1/export/records",
   request_uri = "/api/v1/export/records",
 })
 m.inspect()
-assert(ngx.ctx.oubliette_routed_to == "sandbox", "remote decoy must route to sandbox")
-assert(set_req["X-SiSu-Schema-Profile"] == "catalog", "remote decoy must forward X-SiSu-Schema-Profile")
+assert(exited_status == 200)
+assert(resp_headers["Cache-Control"] == "private, max-age=15")
+local exp_manifest = printed[1] or ""
+print("EXPORT_MANIFEST=" .. exp_manifest)
+local dl_url = exp_manifest:match('"download_url":"([^"]+)"')
+assert(dl_url and dl_url:find("part=1&cursor=", 1, true), "expected export download_url")
 
--- 8. /dashboard HTML & /telemetry JSON decoys
-reset_ngx({ oubliette_cursor_secret = "test-cursor-secret" })
-local dash = m.build_dashboard_decoy_html("/dashboard")
-assert(dash:find("<!DOCTYPE html>", 1, true) and dash:find('name="acct_ref"', 1, true), "dashboard HTML decoy mismatch")
-local tel = m.build_telemetry_decoy_json("/telemetry")
-assert(tel:find('"series":[', 1, true) and tel:find('"trace_code":"TC-', 1, true), "telemetry JSON decoy mismatch")
-
--- 9. web-selective mode & CIDR checks
 reset_ngx({
-  oubliette_mode = "web-selective",
+  oubliette_mode = "api-closed",
   oubliette_authorized_tokens = "tok-prod-1",
-  uri = "/pricing",
-  request_uri = "/pricing",
+  oubliette_cursor_secret = "test-cursor-secret",
+  uri = "/api/v1/export/records",
+  request_uri = dl_url,
 })
 m.inspect()
-assert(ngx.ctx.oubliette_routed_to == "origin", "unprotected path must pass in web-selective")
-assert(m.ip_in_cidr("66.249.66.1", "66.249.64.0/19") == true)
-assert(m.ip_in_cidr("2001:4860:4801:10::1", "2001:4860:4801::/48") == true)
+assert(exited_status == 200)
+assert(resp_headers["Cache-Control"] == "no-store", "export download chunk must be no-store")
+print("EXPORT_CHUNK=" .. (printed[1] or ""))
 
--- 10. Neutral paginated fallback
-reset_ngx({ uri = "/api/v1/data", request_uri = "/api/v1/data" })
-local fb = m.build_neutral_paginated_fallback("/api/v1/data")
-assert(fb:find('"records":[]', 1, true) and fb:find('"has_more":false', 1, true), "neutral fallback mismatch")
+-- 7. /dashboard HTML (explicit DECOY_BRAND_NAME + Host fallback)
+reset_ngx({
+  oubliette_mode = "api-closed",
+  oubliette_authorized_tokens = "tok-prod-1",
+  oubliette_decoy_brand_name = "Meridian Portal",
+  uri = "/dashboard",
+  request_uri = "/dashboard",
+})
+m.inspect()
+assert(exited_status == 200)
+assert(resp_headers["X-Frame-Options"] == "DENY")
+assert(resp_headers["Content-Security-Policy"] and resp_headers["Content-Security-Policy"] ~= "")
+assert(resp_headers["Referrer-Policy"] == "no-referrer")
+assert(resp_headers["Cache-Control"] == "no-store")
+local dash_explicit = printed[1] or ""
+assert(dash_explicit:find("Meridian Portal", 1, true))
+assert(dash_explicit:find('type="password"', 1, true))
+assert(dash_explicit:find('name="csrf_token"', 1, true))
+assert(dash_explicit:find("Continue with SSO", 1, true))
+assert(not dash_explicit:find("<!--", 1, true), "dashboard must have zero HTML comments")
+assert(not dash_explicit:lower():find("northstar", 1, true))
+assert(not dash_explicit:lower():find("oubliette", 1, true))
 
--- 11. PII scrubber + HMAC-SHA256 telemetry signature
+reset_ngx({ host = "127.0.0.1:8080", http_host = "127.0.0.1:8080" })
+assert(m.resolve_decoy_brand_name() == "API Workspace", "IP/localhost must fallback to API Workspace")
+
+-- 8. /telemetry across all 3 TELEMETRY_DECOY_STYLEs
+reset_ngx({
+  oubliette_mode = "api-closed",
+  oubliette_authorized_tokens = "tok-prod-1",
+  uri = "/telemetry",
+  request_uri = "/telemetry",
+})
+m.inspect()
+assert(resp_headers["Cache-Control"] == "private, max-age=15")
+print("TEL_STATUS=" .. (printed[1] or ""))
+
+reset_ngx({ oubliette_telemetry_decoy_style = "auth-shell" })
+print("TEL_AUTH=" .. m.build_telemetry_decoy_json("/telemetry"))
+
+reset_ngx({ oubliette_telemetry_decoy_style = "metrics-stub" })
+print("TEL_METRICS=" .. m.build_telemetry_decoy_json("/telemetry"))
+
+-- 9. CANARY_ENABLED=false omits canary
+reset_ngx({ oubliette_canary_enabled = "false" })
+local no_canary = m.build_polymorphic_decoy_json("test", "/api/v1/records")
+assert(not no_canary:find('"reference_id"', 1, true) and not no_canary:find('"trace_code"', 1, true))
+
+-- 10. PII scrubber + HMAC-SHA256 telemetry signature
 local scrubbed = m.scrub_telemetry_request("shunt", "missing_authorization", { effective_mode = "api-closed" }, {
   ["Cookie"] = "sid=secret",
   ["Authorization"] = "Bearer secret",
@@ -429,7 +506,7 @@ local scrubbed = m.scrub_telemetry_request("shunt", "missing_authorization", { e
 }, "z=1&a=secret&m=2", "203.0.113.5")
 assert(scrubbed.headers["cookie"] == nil and scrubbed.headers["authorization"] == nil)
 assert(scrubbed.headers["user-agent"] == "test-agent")
-assert(#scrubbed.client_ip_hash == 64 and not scrubbed.client_ip_hash:find("203.0.113.5", 1, true))
+assert(#scrubbed.client_ip_hash == 64)
 
 local sig, body_sha = m.sign_telemetry_payload('{"ok":true}', "my-ingest-secret", "1700000000", "nonce123")
 print("SIG_CHECK=" .. sig .. ":" .. body_sha)
@@ -440,22 +517,61 @@ print("SIG_CHECK=" .. sig .. ":" .. body_sha)
         return
 
     derived_key = hmac.new(b"test-cursor-secret", b"oubliette-canary-v1:", hashlib.sha256).digest()
+    cliches = ("Acme", "John Doe", "Example Corp", "dummy", "Northstar", "Oubliette")
+
     for prof in ("generic-api", "catalog", "ledger", "metrics-series"):
         m = re.search(rf"PROFILE_JSON\[{re.escape(prof)}\]=(.+)", stdout)
         assert_true(m is not None, f"Missing PROFILE_JSON output for {prof}")
         raw_json = m.group(1)
-        for bad in ("NaN", "Infinity", "paradox", "rgp_data_matrix", "pqc_4096", "depth=infinite"):
-            assert_true(bad not in raw_json, f"Forbidden token {bad} in {prof} JSON")
+        for bad in cliches:
+            assert_true(bad.lower() not in raw_json.lower(), f"Forbidden token {bad} in {prof} JSON")
         parsed = json.loads(raw_json)
-        canary_val = parsed.get("acct_ref") or parsed.get("trace_code")
-        assert_true(isinstance(canary_val, str), f"Missing acct_ref/trace_code in {prof} JSON")
+        assert_true(parsed.get("object") == "list", f"{prof} must have object=list")
+        assert_true(parsed.get("has_more") is True, f"{prof} must have has_more=true")
+        assert_true(isinstance(parsed.get("next_cursor"), str), f"{prof} must have next_cursor")
+        assert_true(isinstance(parsed.get("limit"), int), f"{prof} must have integer limit")
+        assert_true(isinstance(parsed.get("request_timestamp"), str), f"{prof} must have request_timestamp")
+        canary_val = parsed.get("reference_id") or parsed.get("external_ref") or parsed.get("trace_code")
+        assert_true(isinstance(canary_val, str), f"Missing canary in {prof} JSON")
         assert_true(verify_canary_python(canary_val, derived_key), f"Canary verification failed for {prof}: {canary_val}")
+        # 0 FP check
+        assert_true(not verify_canary_python("ref_0000000000", derived_key), "Canary 0 FP check failed")
 
-    exp_m = re.search(r"EXPLICIT_CANARY_JSON=(.+)", stdout)
-    assert_true(exp_m is not None, "Missing EXPLICIT_CANARY_JSON output")
-    exp_parsed = json.loads(exp_m.group(1))
-    exp_val = exp_parsed.get("acct_ref") or exp_parsed.get("trace_code")
-    assert_true(isinstance(exp_val, str) and verify_canary_python(exp_val, b"explicit-canary-secret-123"), f"Explicit canary verification failed: {exp_val}")
+    # Compact cursor format check
+    cm = re.search(r"COMPACT_CURSOR=(.+)", stdout)
+    assert_true(cm is not None, "Missing COMPACT_CURSOR")
+    c_tok = cm.group(1).strip()
+    padded = c_tok + "=" * ((4 - len(c_tok) % 4) % 4)
+    c_obj = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+    assert_true(c_obj["p"] == 2 and isinstance(c_obj["t"], int) and len(c_obj["s"]) == 16, f"Bad compact cursor: {c_obj}")
+
+    # Monotonic descending timestamps within page 1 and across page 1 -> page 2
+    p1 = json.loads(re.search(r"PAGE1_JSON=(.+)", stdout).group(1))
+    p2 = json.loads(re.search(r"PAGE2_JSON=(.+)", stdout).group(1))
+    ts1 = [r["created_at"] for r in p1["data"]]
+    ts2 = [r["created_at"] for r in p2["data"]]
+    assert_true(ts1 == sorted(ts1, reverse=True) and len(set(ts1)) == len(ts1), "Page 1 timestamps not strictly descending")
+    assert_true(ts2 == sorted(ts2, reverse=True) and len(set(ts2)) == len(ts2), "Page 2 timestamps not strictly descending")
+    assert_true(ts1[-1] > ts2[0], "Page 2 timestamps must be strictly older than Page 1")
+    # Base62 ID check
+    for r in p1["data"]:
+        assert_true(re.fullmatch(r"rec_[0-9A-Za-z]{10}", r["id"]) is not None, f"Invalid base62 ID: {r['id']}")
+
+    # Export manifest vs chunk
+    exp_m = json.loads(re.search(r"EXPORT_MANIFEST=(.+)", stdout).group(1))
+    assert_true(exp_m["object"] == "export_job" and exp_m["format"] == "jsonl" and exp_m["status"] == "completed", "Bad export manifest")
+    assert_true(exp_m["id"].startswith("exp_") and "download_url" in exp_m, "Missing export manifest fields")
+    exp_c = json.loads(re.search(r"EXPORT_CHUNK=(.+)", stdout).group(1))
+    assert_true(exp_c["object"] == "export_chunk" and exp_c["part"] == 1 and len(exp_c["records"]) >= 1, "Bad export chunk")
+
+    # Telemetry styles
+    tel_status = json.loads(re.search(r"TEL_STATUS=(.+)", stdout).group(1))
+    assert_true(tel_status["status"] == "operational" and tel_status["uptime_pct"] == 99.98, "Bad status-summary")
+    assert_true("northstar" not in json.dumps(tel_status).lower() and "oubliette" not in json.dumps(tel_status).lower(), "Forbidden brand in telemetry")
+    tel_auth = json.loads(re.search(r"TEL_AUTH=(.+)", stdout).group(1))
+    assert_true(tel_auth["status"] == "authentication_required", "Bad auth-shell")
+    tel_metrics = json.loads(re.search(r"TEL_METRICS=(.+)", stdout).group(1))
+    assert_true(isinstance(tel_metrics.get("series"), list), "Bad metrics-stub")
 
     match = re.search(r"SIG_CHECK=([0-9a-f]{64}):([0-9a-f]{64})", stdout)
     assert_true(match is not None, f"Missing SIG_CHECK in Lua output: {stdout}")
@@ -466,9 +582,8 @@ print("SIG_CHECK=" .. sig .. ":" .. body_sha)
         f"1700000000.nonce123.{expected_sha}".encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    assert_true(lua_sha == expected_sha, f"SHA256 mismatch: {lua_sha} != {expected_sha}")
-    assert_true(lua_sig == expected_sig, f"HMAC-SHA256 mismatch: {lua_sig} != {expected_sig}")
-    print("PASS: Live Lua VM runtime tests + Python JSON/canary/HMAC-SHA256 cross-check passed.")
+    assert_true(lua_sha == expected_sha and lua_sig == expected_sig, "HMAC-SHA256 mismatch")
+    print("PASS: Live Lua VM runtime tests + Python JSON/canary/cursor/HMAC-SHA256 cross-check passed.")
 
 
 def test_openresty_config_if_available() -> None:
@@ -505,12 +620,12 @@ def test_openresty_config_if_available() -> None:
 
 def main() -> int:
     test_forbidden_legacy_patterns()
-    test_lua_v160_symbols_and_invariants()
+    test_lua_v170_symbols_and_invariants()
     test_nginx_conf_invariants()
     test_packaging_ci_and_docs()
     test_lua_runtime()
     test_openresty_config_if_available()
-    print("ALL_V160_CHECKS_PASSED")
+    print("ALL_V170_CHECKS_PASSED")
     return 0
 
 

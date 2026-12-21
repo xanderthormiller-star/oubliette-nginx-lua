@@ -26,9 +26,9 @@ jobs:
         run: |
           docker run --rm oubliette-nginx-lua:ci /usr/local/openresty/bin/openresty -t
 
-      - name: Run v1.6.0 test suite
+      - name: Run v1.7.0 test suite
         run: |
-          python3 tests/test_nginx_v160.py
+          python3 tests/test_nginx_v170.py
 
       - name: Smoke check container startup and /health fail-safe
         run: |
@@ -38,11 +38,11 @@ jobs:
           docker exec "$CID" /usr/local/openresty/luajit/bin/luajit -e '
             package.path = "/etc/nginx/lua/?.lua;" .. package.path
             local m = require("oubliette_shunt")
-            assert(m.VERSION == "1.6.0", "unexpected version")
+            assert(m.VERSION == "1.7.0", "unexpected version")
             local sig, sha = m.sign_telemetry_payload("{\"ok\":true}", "secret", 1700000000, "abc")
             assert(#sig == 64 and #sha == 64, "invalid hmac-sha256 signature")
-            local k, v = m.build_canary_provenance("sess-ci", 1, "/api/v1/records", "acct_ref")
-            assert(k == "acct_ref" and v:match("^ref_[0-9a-f]+$"), "invalid canary")
+            local k, v = m.build_canary_provenance("sess-ci", 1, "/api/v1/records", "reference_id")
+            assert(k == "reference_id" and v:match("^ref_[0-9a-f]+$"), "invalid canary")
             assert(m.verify_canary_provenance(v), "canary verification failed")
           '
           # With empty AUTHORIZED_TOKENS and api-closed, container fails safe to shadow-log-only;

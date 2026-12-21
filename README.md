@@ -1,12 +1,16 @@
-# Oubliette Edge Shunt — OpenResty / NGINX Lua Module (v1.6.0, MIT)
+# Oubliette Edge Shunt — OpenResty / NGINX Lua Module (v1.7.0, MIT)
 
-Hardened OpenResty / NGINX reverse-proxy ingress implementing SiSu's Oubliette Architecture Layer-0 / Layer-1 edge shunt with zero predictable auth defaults, false-positive protection, Architecture 1 Zero Trust origin auth, O(1) schema-profiled edge-local decoys with cryptographic canary provenance, and PII-scrubbed signed telemetry.
+Hardened OpenResty / NGINX reverse-proxy ingress implementing SiSu's Oubliette Architecture Layer-0 / Layer-1 edge shunt with zero predictable auth defaults, false-positive protection, Architecture 1 Zero Trust origin auth, O(1) route-specific edge-local decoys with dynamic neutral branding, repeat-stable ETags, compact HMAC-SHA256 cursors, cryptographic canary provenance, and PII-scrubbed signed telemetry.
 
-## What's New in v1.6.0
+## What's New in v1.7.0
 
-- **Schema-Profiled Decoy Templates (`DECOY_SCHEMA_PROFILE`)**: Supports `generic-api` *(default)*, `catalog`, `ledger`, and `metrics-series` with fluent, RFC-8259 schema-valid, low-perplexity synthetic record templates and coherent cursor-seeded multi-page `?cursor=<base64url-hmac>` pagination. When `DECOY_EXECUTION=remote`, forwards `X-SiSu-Schema-Profile: <profile>` to `SANDBOX_URL`.
-- **Cryptographic Canary Provenance (`CANARY_ENABLED` / `CANARY_SECRET`)**: Enabled by default (`CANARY_ENABLED=true`). Uses `CANARY_SECRET` (or an HMAC-SHA256 key derived from `OUBLIETTE_CURSOR_SECRET` with `"oubliette-canary-v1:"`) via `resty.openssl.hmac` / `resty.hmac` (with pure-Lua HMAC-SHA256 fallback) to embed one format-valid synthetic provenance ID (`acct_ref: "ref_<10-hex>"` or `trace_code: "TC-<4>-<6>"`, never labelled `canary` or `watermark`) per decoy response.
-- **Preserved v1.5.0 Security Invariants**: Zero predictable `tok_auto_*` defaults (fail-safe from `api-closed` to `shadow-log-only` when `AUTHORIZED_TOKENS` is unset), three operational modes (`shadow-log-only`, `api-closed`, `web-selective`), constant-time XOR auth, `AUTH_401_ON_EXPIRED=true`, `PASS_THROUGH_PATHS`, Architecture 1 Zero Trust origin auth (`CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`), bounded `EDGE_MAX_SHUNT_RPS`, PII-scrubbed signed async telemetry, `proxy_intercept_errors on` neutral `200 OK` fallback, and `more_clear_headers 'X-Oubliette-*'`.
+- **Dynamic Neutral Branding (`DECOY_BRAND_NAME`)**: Removes all hardcoded brand strings from `/dashboard`, `/telemetry`, `/lure`, HTML titles, and JSON metadata. Derives a neutral workspace label from the `Host` header when `DECOY_BRAND_NAME` is unset (fallback `"API Workspace"`).
+- **Differentiated Route-Specific Schemas**:
+  - `/api/v1/records`: Paginated list envelope (`object: "list"`, `data[]`/`items[]`, `has_more`, `next_cursor`, `limit`, `request_timestamp`) with realistic base62 IDs (`rec_...`), non-round amounts, and monotonically descending ISO-8601 UTC timestamps across pages.
+  - `/api/v1/export/records`: Distinct `export_job` manifest (`id: "exp_..."`, `format: "jsonl"`, `row_count`, `byte_size`, `checksum_sha256`, `download_url`) and `export_chunk` batch-chunk records on `?part=`/`?cursor=`.
+  - `/dashboard`: Minimal SSO/Workspace sign-in HTML with email/password form, deterministic `csrf_token`, `"Continue with SSO"`, `X-Frame-Options: DENY`, `Content-Security-Policy`, and `Referrer-Policy`.
+  - `/telemetry` (`TELEMETRY_DECOY_STYLE`): Defaults to `"status-summary"` (`service`, `status: "operational"`, `region`, `api_version`, `uptime_pct: 99.98`, `build`, `checked_at`) with zero fake tenant counters; also supports `"auth-shell"` and `"metrics-stub"`.
+- **Realistic Headers, Compact Cursors & Repeat Stability**: Emits `X-Request-Id`, repeat-stable `ETag`, `Last-Modified`, `Vary: Accept-Encoding, Authorization`, `RateLimit-Limit`, `RateLimit-Remaining` (varying per cursor/session hash from `120`), `RateLimit-Reset`, `X-Content-Type-Options: nosniff`, `Cache-Control` (`private, max-age=15` on list/status routes; `no-store` on dashboard/auth/export-download), and `X-Api-Version: 2026-04-01` (`DECOY_API_VERSION`). Uses compact `base64url` cursors (`{"p":<page>,"t":<epoch>,"s":"<8-byte-hmac-tag>"}`), non-repeating provenance canaries (`reference_id`/`external_ref`/`trace_code`), and optional `DECOY_LATENCY_JITTER_MS` (default `"0"`).
 
 ## Canary Verifier CLI
 
@@ -77,6 +81,10 @@ Cloudflare AI Labyrinth is an effective built-in **HTTP tarpit for HTML web craw
 | `OUBLIETTE_MODE` | `shadow-log-only` | `shadow-log-only`, `api-closed`, or `web-selective`. |
 | `DECOY_EXECUTION` | `edge-local` | `edge-local` (O(1) in-process decoys) or `remote` (proxy to `SANDBOX_URL`). |
 | `DECOY_SCHEMA_PROFILE` | `generic-api` | Decoy payload template: `generic-api`, `catalog`, `ledger`, or `metrics-series` (also sent as `X-SiSu-Schema-Profile` when `DECOY_EXECUTION=remote`). |
+| `DECOY_BRAND_NAME` | `""` | Optional workspace brand label for `/dashboard`, `/telemetry`, and `/lure` (derived from `Host` when unset; fallback `"API Workspace"`). |
+| `TELEMETRY_DECOY_STYLE` | `status-summary` | `/telemetry` decoy response style: `status-summary`, `auth-shell`, or `metrics-stub`. |
+| `DECOY_API_VERSION` | `2026-04-01` | Value emitted in `X-Api-Version` and `/telemetry` `api_version`. |
+| `DECOY_LATENCY_JITTER_MS` | `0` | Optional bounded latency jitter (ms) applied before serving edge-local decoys. |
 | `CANARY_ENABLED` | `true` | Embeds one format-valid synthetic provenance ID (`acct_ref` or `trace_code`) per decoy response. |
 | `CANARY_SECRET` | `""` | Optional HMAC-SHA256 secret for canary IDs (defaults to key derived from `OUBLIETTE_CURSOR_SECRET` with `"oubliette-canary-v1:"`). |
 | `ORIGIN_URL` | `""` | Optional Layer-0 origin URL (falls back to `production_origin` upstream). |
